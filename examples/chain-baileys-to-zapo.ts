@@ -20,7 +20,7 @@ import { createSqliteStore } from '@zapo-js/store-sqlite'
 import { createPinoLogger, createStore, WaClient } from 'zapo-js'
 import type { WaAppStateSyncKey } from 'zapo-js/appstate'
 
-import type { BaileysAuthSnapshot } from '@adapters/baileys'
+import { type BaileysAuthSnapshot, parseBaileysFileName } from '@adapters/baileys'
 import { snapshot } from '@api'
 import { bufferJsonReviver } from '@codec/buffer-json'
 
@@ -34,15 +34,13 @@ function readBaileysMultiFile(dir: string): BaileysAuthSnapshot {
     const creds = JSON.parse(credsRaw, bufferJsonReviver)
     const keys: Record<string, Record<string, unknown>> = {}
     for (const f of readdirSync(dir)) {
-        if (f === 'creds.json') continue
-        const m = /^([a-z-]+)-(.+)\.json$/i.exec(f)
-        if (!m) continue
-        const id = m[2]!.replace(/__/g, '/').replace(/-/g, ':')
+        // null for creds.json, `.bak`/`.tmp` files and unknown record types
+        const name = parseBaileysFileName(f)
+        if (!name) continue
         try {
             const text = readFileSync(join(dir, f), 'utf-8')
             const value = JSON.parse(text, bufferJsonReviver)
-            if (!keys[m[1]!]) keys[m[1]!] = {}
-            keys[m[1]!]![id] = value
+            ;(keys[name.type] ??= {})[name.id] = value
         } catch {
             /* skip */
         }
@@ -92,10 +90,13 @@ async function main(): Promise<void> {
             threads: 'sqlite',
             contacts: 'sqlite',
             privacyToken: 'sqlite'
-        }
+        },
+        cacheProviders: { deviceList: 'sqlite', messageSecret: 'sqlite' }
     })
     const session = store.session(SESSION_ID)
     await session.auth.save(z.credentials)
+    await session.signal.setRegistrationInfo(z.credentials.registrationInfo)
+    await session.signal.setSignedPreKey(z.credentials.signedPreKey)
     for (const pk of z.preKeys ?? []) await session.preKey.putPreKey(pk)
     if (z.identities?.length) {
         await session.identity.setRemoteIdentities(
@@ -125,6 +126,15 @@ async function main(): Promise<void> {
     }
     if (z.deviceLists?.length) {
         await session.deviceList.upsertUserDevicesBatch(z.deviceLists)
+    }
+    if (z.contacts?.length) await session.contacts.upsertBatch(z.contacts)
+    if (z.messageSecrets?.length) {
+        await session.messageSecret.setBatch(
+            z.messageSecrets.map(({ messageId, secret, senderJid }) => ({
+                messageId,
+                entry: { secret, senderJid }
+            }))
+        )
     }
     console.log('[3] ✓ store populated; starting client…')
 

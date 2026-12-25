@@ -52,6 +52,41 @@ const { data, losses } = migrate({ from: 'baileys', to: 'zapo', data: baileysAut
 Both `'baileys' | 'zapo' | 'whatsmeow' | 'wa-web' | 'whatsapp-rust'` strings
 and the adapter objects (`baileysAdapter`, etc.) are accepted everywhere.
 
+## Library versions
+
+Reading needs no configuration. The adapters recognise every format below from
+the data itself.
+
+| Library         | Versions                                                         |
+| --------------- | ---------------------------------------------------------------- |
+| `baileys`       | 6.7.21 to 6.7.24, 7.0.0-rc.9 to 7.3.0                            |
+| `whatsmeow`     | schema v11 to v16 (May to December 2026); HyperMeow up to v22    |
+| `whatsapp-rust` | 0.6 to 0.9                                                       |
+| `zapo`          | `zapo-js` 0.3 to 1.14                                            |
+| `wa-web`        | IndexedDB layout of December 2026, and the older one of May 2026 |
+
+Two libraries changed their format in a way that one output cannot serve all
+versions. For those, say which version will open the result:
+
+```ts
+snapshot.to('baileys', ir, { targetVersion: '6' })
+snapshot.to('whatsapp-rust', ir, { targetVersion: '0.7' })
+
+// the same with migrate()
+migrate({ from: 'zapo', to: 'baileys', data, writeOptions: { targetVersion: '6' } })
+```
+
+| Library         | `targetVersion`   | Use it for                                                         |
+| --------------- | ----------------- | ------------------------------------------------------------------ |
+| `baileys`       | `'7'` (default)   | 7.0.0-rc.9 and later                                               |
+|                 | `'6'`             | 6.7.x. Contacts with a LID are filed under the name 6.x looks for. |
+| `whatsapp-rust` | `'0.6'` (default) | 0.6. App-state blobs are bincode.                                  |
+|                 | `'0.7'`           | 0.7 and later. App-state blobs are protobuf.                       |
+
+If you pick the wrong one for whatsapp-rust it ignores the app-state rows and
+syncs that state again. If you pick the wrong one for Baileys 6.x it does not
+find the sessions of LID contacts.
+
 ## Working with the IR directly (custom storage backends)
 
 If your auth state lives in MySQL / Postgres / Redis / MongoDB instead of one
@@ -116,51 +151,79 @@ implementations of both sides for every supported lib.
 ```ts
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { bufferJsonReviver, type BaileysAuthSnapshot } from 'wa-store-migrate'
+import { bufferJsonReviver, parseBaileysFileName, type BaileysAuthSnapshot } from 'wa-store-migrate'
 
 function readBaileysMultiFile(dir: string): BaileysAuthSnapshot {
-    const creds = JSON.parse(readFileSync(join(dir, 'creds.json'), 'utf-8'), bufferJsonReviver)
+    const read = (file: string) =>
+        JSON.parse(readFileSync(join(dir, file), 'utf-8'), bufferJsonReviver)
     const keys: Record<string, Record<string, unknown>> = {}
-    for (const f of readdirSync(dir)) {
-        if (f === 'creds.json') continue
-        const m = /^([a-z-]+)-(.+)\.json$/i.exec(f)
-        if (!m) continue
-        // baileys' fixFileName: `:` → `-`, `/` → `__`. Reverse it.
-        const id = m[2]!.replace(/__/g, '/').replace(/-/g, ':')
-        const value = JSON.parse(readFileSync(join(dir, f), 'utf-8'), bufferJsonReviver)
-        ;(keys[m[1]!] ??= {})[id] = value
+    for (const file of readdirSync(dir)) {
+        // null for creds.json, the .bak and .tmp files of 7.1+ and unknown types
+        const name = parseBaileysFileName(file)
+        if (name) (keys[name.type] ??= {})[name.id] = read(file)
     }
-    return { creds, keys: keys as never }
+    return { creds: read('creds.json'), keys: keys as never }
 }
 ```
 
-**Write** — back to a multi-file dir consumable by `useMultiFileAuthState`:
+Do not undo the file names with a regular expression. Baileys replaces `:` with
+`-` and `/` with `__`, but some ids contain a `-` of their own, such as the
+ids of old groups (`<phone>-<timestamp>@g.us`).
+
+**Read** from `useSqliteAuthState` (7.1+). Both tables hold the same JSON as the
+files:
+
+```ts
+import Database from 'better-sqlite3'
+import { bufferJsonReviver, type BaileysAuthSnapshot } from 'wa-store-migrate'
+
+function readBaileysSqlite(dbPath: string): BaileysAuthSnapshot {
+    const db = new Database(dbPath, { readonly: true })
+    const { value } = db.prepare('SELECT value FROM creds').get() as { value: string }
+    const keys: Record<string, Record<string, unknown>> = {}
+    const rows = db.prepare('SELECT type, id, value FROM signal_keys').all() as {
+        type: string
+        id: string
+        value: string
+    }[]
+    for (const row of rows) {
+        ;(keys[row.type] ??= {})[row.id] = JSON.parse(row.value, bufferJsonReviver)
+    }
+    return { creds: JSON.parse(value, bufferJsonReviver), keys: keys as never }
+}
+```
+
+With your own `SignalKeyStore`, pass what it returns. Session and sender-key
+values may be the JSON objects, or bytes.
+
+**Write** back to a multi-file dir consumable by `useMultiFileAuthState`:
 
 ```ts
 import { mkdirSync, writeFileSync } from 'node:fs'
-import { resolve } from 'node:path'
-import { bufferJsonReplacer, type BaileysAuthSnapshot } from 'wa-store-migrate'
+import { join } from 'node:path'
+import {
+    baileysFileName,
+    bufferJsonReplacer,
+    type BaileysAuthSnapshot,
+    type BaileysKeyType
+} from 'wa-store-migrate'
 
 function writeBaileysMultiFile(dir: string, out: BaileysAuthSnapshot): void {
+    const write = (file: string, value: unknown) =>
+        writeFileSync(join(dir, file), JSON.stringify(value, bufferJsonReplacer), 'utf-8')
     mkdirSync(dir, { recursive: true })
-    writeFileSync(
-        resolve(dir, 'creds.json'),
-        JSON.stringify(out.creds, bufferJsonReplacer, 2),
-        'utf-8'
-    )
-    for (const [type, dict] of Object.entries(out.keys)) {
-        for (const [id, value] of Object.entries(dict ?? {})) {
-            if (!value) continue
-            const safe = id.replace(/\//g, '__').replace(/:/g, '-')
-            writeFileSync(
-                resolve(dir, `${type}-${safe}.json`),
-                JSON.stringify(value, bufferJsonReplacer, 2),
-                'utf-8'
-            )
+    write('creds.json', out.creds)
+    for (const [type, records] of Object.entries(out.keys)) {
+        for (const [id, value] of Object.entries(records ?? {})) {
+            if (value) write(baileysFileName(type as BaileysKeyType, id), value)
         }
     }
 }
 ```
+
+Or let Baileys do it, which works for every auth state:
+`Object.assign(state.creds, out.creds)`, `await saveCreds()` and
+`await state.keys.set(out.keys)`.
 
 Full example: [`examples/wa-web-to-baileys.ts`](examples/wa-web-to-baileys.ts)
 
@@ -199,10 +262,13 @@ async function writeZapoStore(
             threads: 'sqlite',
             contacts: 'sqlite',
             privacyToken: 'sqlite'
-        }
+        },
+        cacheProviders: { deviceList: 'sqlite', messageSecret: 'sqlite' }
     })
     const s = store.session(sessionId)
     await s.auth.save(data.credentials)
+    await s.signal.setRegistrationInfo(data.credentials.registrationInfo)
+    await s.signal.setSignedPreKey(data.credentials.signedPreKey)
     for (const k of data.preKeys ?? []) await s.preKey.putPreKey(k)
     if (data.identities?.length) {
         await s.identity.setRemoteIdentities(
@@ -217,8 +283,33 @@ async function writeZapoStore(
     for (const sk of data.senderKeys ?? []) {
         await s.senderKey.upsertSenderKey(sk.record as never)
     }
+    if (data.appState) {
+        await s.appState.upsertSyncKeys(data.appState.keys as never)
+        await s.appState.setCollectionStates(
+            Object.entries(data.appState.collections).map(([collection, c]) => ({
+                collection: collection as never,
+                version: c.version,
+                hash: c.hash,
+                indexValueMap: new Map(Object.entries(c.indexValueMap))
+            }))
+        )
+    }
+    if (data.privacyTokens?.length) await s.privacyToken.upsertBatch(data.privacyTokens)
+    if (data.deviceLists?.length) await s.deviceList.upsertUserDevicesBatch(data.deviceLists)
+    if (data.contacts?.length) await s.contacts.upsertBatch(data.contacts)
+    if (data.messageSecrets?.length) {
+        await s.messageSecret.setBatch(
+            data.messageSecrets.map(({ messageId, secret, senderJid }) => ({
+                messageId,
+                entry: { secret, senderJid }
+            }))
+        )
+    }
 }
 ```
+
+The contacts matter even if you do not show them: zapo 1.x stores which LID
+belongs to which phone number there.
 
 Full example: [`examples/wa-web-to-zapo.ts`](examples/wa-web-to-zapo.ts)
 
@@ -250,33 +341,47 @@ func DumpDevice(client *whatsmeow.Client) ([]byte, error) {
             "advSecretKey":   base64.StdEncoding.EncodeToString(d.AdvSecretKey),
             "account":        account(d.Account),
             "meJid":          d.ID.String(),
+            "meLid":          d.LID.String(),
+            "lidMigrationTs": d.LIDMigrationTimestamp,
+            // "nctSalt": the row of whatsmeow_nct_salt
         },
         // sessions/sender-keys: read from sqlstore as raw bytes, then
         // base64-encode for the JSON wire.
+        // "lidMappings": the rows of whatsmeow_lid_map. Do not leave them out:
+        // sessions are filed under LIDs, and this says whose they are.
     })
 }
 ```
 
-On the Node side, decode every base64 string back to `Uint8Array`:
+[`examples/chain-whatsmeow-to-rust.ts`](examples/chain-whatsmeow-to-rust.ts) reads
+every table from whatsmeow's sqlite file in Node instead, without Go.
+
+On the Node side, decode the base64 byte fields back to `Uint8Array`:
 
 ```ts
 import { readFileSync } from 'node:fs'
 import type { WhatsmeowSnapshot } from 'wa-store-migrate'
 
-function decodeBase64Leaves<T>(v: T): T {
-    if (typeof v === 'string') return Buffer.from(v, 'base64') as unknown as T
-    if (Array.isArray(v)) return v.map(decodeBase64Leaves) as unknown as T
-    if (v && typeof v === 'object') {
-        const out: Record<string, unknown> = {}
-        for (const k of Object.keys(v as object))
-            out[k] = decodeBase64Leaves((v as Record<string, unknown>)[k])
-        return out as T
+// every other string is a JID, a name or an id
+const BYTES = new Set(
+    (
+        'pubKey privKey signature advSecretKey details accountSignatureKey accountSignature ' +
+        'deviceSignature nctSalt identityKey session record keyId keyData fingerprint hash ' +
+        'indexMac valueMac token key'
+    ).split(' ')
+)
+
+function decodeBytes(value: unknown, name = ''): unknown {
+    if (typeof value === 'string') {
+        return BYTES.has(name) ? new Uint8Array(Buffer.from(value, 'base64')) : value
     }
-    return v
+    if (Array.isArray(value)) return value.map((v) => decodeBytes(v))
+    if (value === null || typeof value !== 'object') return value
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, decodeBytes(v, k)]))
 }
 
 const raw = JSON.parse(readFileSync(jsonPath, 'utf-8'))
-const dump = decodeBase64Leaves(raw) as WhatsmeowSnapshot
+const dump = decodeBytes(raw) as WhatsmeowSnapshot
 ```
 
 If you instead persisted via `snapshot.toJSON(ir)` (lib-agnostic IR JSON),
@@ -319,9 +424,9 @@ flows have been validated end-to-end on the write side yet.
 
 ```ts
 import Database from 'better-sqlite3'
-import type { WhatsappRustSnapshot } from 'wa-store-migrate'
+import type { LibInput } from 'wa-store-migrate'
 
-function readRustDb(dbPath: string, deviceId = 1): WhatsappRustSnapshot {
+function readRustDb(dbPath: string, deviceId = 1): LibInput<'whatsapp-rust'> {
     const db = new Database(dbPath, { readonly: true })
     const dev = db.prepare('SELECT * FROM device WHERE id = ?').get(deviceId) as any
     const splitKp = (b: Buffer) => ({
@@ -337,27 +442,35 @@ function readRustDb(dbPath: string, deviceId = 1): WhatsappRustSnapshot {
             signedPreKeyId: dev.signed_pre_key_id,
             signedPreKeySignature: new Uint8Array(dev.signed_pre_key_signature),
             advSecretKey: new Uint8Array(dev.adv_secret_key),
-            account: dev.account ? new Uint8Array(dev.account) : undefined,
-            pn: dev.pn || undefined,
-            lid: dev.lid || undefined,
-            pushName: dev.push_name
+            ...(dev.account ? { account: new Uint8Array(dev.account) } : {}),
+            ...(dev.pn ? { pn: dev.pn } : {}),
+            ...(dev.lid ? { lid: dev.lid } : {}),
+            pushName: dev.push_name,
+            nextPreKeyId: dev.next_pre_key_id,
+            serverHasPrekeys: !!dev.server_has_prekeys,
+            ...(dev.nct_salt ? { nctSalt: new Uint8Array(dev.nct_salt) } : {})
         },
         preKeys: db
             .prepare('SELECT id, key, uploaded FROM prekeys WHERE device_id = ?')
             .all(deviceId)
             .map((r: any) => ({
                 keyId: r.id,
-                keyPair: splitKp(r.key),
+                // an encoded record, not 64 bytes like the device keys
+                record: new Uint8Array(r.key),
                 uploaded: !!r.uploaded
             })),
         sessions: db
             .prepare('SELECT address, record FROM sessions WHERE device_id = ?')
             .all(deviceId)
             .map((r: any) => ({ address: r.address, record: new Uint8Array(r.record) }))
-        // …repeat for senderKeys, identities, app_state_*, tc_tokens, device_registry
+        // …repeat for sender_keys, sender_key_devices, identities, app_state_*,
+        // tc_tokens, device_registry, lid_pn_mapping and msg_secrets (0.7+)
     }
 }
 ```
+
+[`examples/chain-rust-to-baileys.ts`](examples/chain-rust-to-baileys.ts) has the
+complete reader.
 
 **Write** — two paths, pick by where you want the work to happen:
 
@@ -402,15 +515,23 @@ function writeRustDb(
     // INSERT rows from `snap.device`, `snap.preKeys`, `snap.sessions`,
     // `snap.senderKeys`, `snap.identities`, `snap.appStateKeys`,
     // `snap.appStateVersions`, `snap.appStateMutationMacs`,
-    // `snap.senderKeyDevices` — all FK'd to `device_id`. The
-    // `app_state_versions.state_data` column is bincode-encoded `HashState`
-    // (see `examples/wa-web-to-rust.ts` for the encoder).
+    // `snap.senderKeyDevices`, `snap.tcTokens`, `snap.deviceRegistry`,
+    // `snap.lidPnMapping`, `snap.msgSecrets` — all FK'd to `device_id`.
     db.close()
 }
 ```
 
-Full example: [`examples/wa-web-to-rust.ts`](examples/wa-web-to-rust.ts)
-covers the Node-side direct-SQL path end to end.
+Four columns take something other than the field of the same name:
+
+| Column                          | Value                                                       |
+| ------------------------------- | ----------------------------------------------------------- |
+| `prekeys.key`                   | `preKeys[].record`                                          |
+| `app_state_keys.key_data`       | `appStateKeys[].record`                                     |
+| `app_state_versions.state_data` | `appStateVersions[].stateData`, made with the right version |
+| `device_registry.user_id`       | `deviceRegistry[].userId`                                   |
+
+Pass `{ targetVersion: '0.7' }` when the database is for 0.7 or later. The Rust
+runner does not need it, because the `Backend` picks the format itself.
 
 ## Direction matrix (20 routes)
 
@@ -434,20 +555,48 @@ are two severities:
 
 Drops per destination (when the source carries data in that domain):
 
-| Destination     | Drops                            |
-| --------------- | -------------------------------- |
-| `zapo`          | none                             |
-| `baileys`       | `contacts`, `messageSecrets`     |
-| `whatsmeow`     | `deviceLists`                    |
-| `wa-web`        | none (post-`c.us` normalization) |
-| `whatsapp-rust` | `contacts`, `messageSecrets`     |
+| Destination                     | Drops                                                                                 |
+| ------------------------------- | ------------------------------------------------------------------------------------- |
+| `zapo`                          | status sessions                                                                       |
+| `baileys`                       | `contacts`, post-quantum sessions                                                     |
+| `baileys`, `targetVersion: '6'` | also `privacyTokens`, `deviceLists`, `lidMappings`, `messageSecrets`, status sessions |
+| `whatsmeow`                     | `deviceLists`                                                                         |
+| `wa-web`                        | none (post-`c.us` normalization)                                                      |
+| `whatsapp-rust`                 | `contacts`                                                                            |
+
+Some libraries keep a separate session per device for status updates, or for
+post-quantum encryption. If the destination has no place for one, the entry in
+`losses` names it. The ordinary session with that device is migrated either way.
 
 Warns (declared via `capabilities.lossy`):
 
-| Adapter         | Domains                                   | Why                                                                                                                                                             |
-| --------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `baileys`       | `sessions`, `senderKeys`, `privacyTokens` | Skipped HKDF message keys dropped; only the latest sender-key state is kept (libsignal stores up to 5); privacyToken timestamp loses sub-second precision       |
-| `whatsapp-rust` | `appStateVersions`                        | `state_data` is bincode `HashState`; the `index_value_map` field rides in `app_state_mutation_macs` — round-trip preserves `(version, hash, mutationMacs)` only |
+| Adapter         | Domains                                   | Why                                                                                                                                                       |
+| --------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `baileys`       | `sessions`, `senderKeys`, `privacyTokens` | Keys of skipped messages survive only when the source kept their seeds (see [Limits](#limits)); privacyToken timestamps lose sub-second precision         |
+| `zapo`          | `senderKeys`                              | One sender-key state per sender. The newest is kept                                                                                                       |
+| `whatsapp-rust` | `appStateVersions`                        | `state_data` is a `HashState`; the `index_value_map` field rides in `app_state_mutation_macs` — round-trip preserves `(version, hash, mutationMacs)` only |
+
+### Limits
+
+The stores do not all save the same things, so a few old messages can become
+unreadable. New messages are not affected in any direction.
+
+- **Skipped one-to-one messages into Baileys.** When messages arrive out of
+  order, the keys of the missing ones are saved for later. Baileys saves a seed.
+  whatsmeow, zapo, WA Web and whatsapp-rust 0.6 save only the keys derived from
+  it, and the seed cannot be computed back. If such a message arrives after the
+  move, Baileys cannot decrypt it and asks the sender to send it again.
+- **Skipped group messages out of zapo and WA Web.** The same, with Baileys,
+  whatsmeow and whatsapp-rust saving the seed.
+- **Older group keys and zapo.** zapo keeps only the newest key of each sender.
+  Messages sent with an earlier one and delivered late cannot be read after a
+  move to or from zapo.
+- **Status sessions.** Baileys 7.2 and later, whatsapp-rust and HyperMeow can keep
+  a second session per device for status posts. Older versions of Baileys have
+  none, so they cannot read a status post sent on one.
+- **Post-quantum pre-keys.** They are not migrated. Libraries that use them
+  create and upload new ones. A first message encrypted with an old one has to
+  be sent again.
 
 ## Filtering domains
 
@@ -481,7 +630,8 @@ const result = migrate({
 ```
 
 The validator is structural (key sizes, signature length, `registrationId`
-range, empty proto bytes) — not cryptographic.
+range, empty proto bytes) — not cryptographic. `registrationId` may be any
+unsigned 32-bit number, because whatsmeow and whatsapp-rust use all of them.
 
 ## Per-adapter notes
 
@@ -497,7 +647,10 @@ Snapshot shape mirrors `AuthenticationState` from `baileys/src/Types/Auth.ts`:
 ```
 
 Both forms accepted on input: libsignal-node's JS object form (what
-`SignalKeyStore` returns) or raw `Uint8Array`.
+`SignalKeyStore` returns) or raw `Uint8Array`. Bytes may be the UTF-8 JSON of
+6.x and 7.0, or the libsignal protobuf 7.1+ can store.
+
+Output is always the JSON form, which every version reads.
 
 ### `zapo`
 
@@ -511,6 +664,9 @@ Sessions and sender-keys are persisted as the UTF-8 bytes of
 `go.mau.fi/libsignal`'s JSON struct serialization (NOT proto wire format).
 The adapter contains a hand-written codec for that mapping
 ([`go-libsignal-codec.ts`](src/adapters/whatsmeow/go-libsignal-codec.ts)).
+
+HyperMeow stores the same things, plus status and post-quantum sessions under
+addresses that end in `_status` and `_pq`. Use this adapter for both.
 
 ### `wa-web`
 
@@ -527,18 +683,21 @@ Notes:
 - wa-web wipes `advSecretKey` after pair-success (see
   `WAWebCompanionRegUtils.clearADVSecretKey`). Empty `advSecretKey` is a
   legitimate state — the validator accepts length 0.
+- LID ↔ phone-number pairs are part of the `contact` table and privacy tokens
+  part of the `chat` table. If you dumped a session with an older copy of
+  `wa-web-dump.js`, dump it again to get both.
 
 ### `whatsapp-rust`
 
 Sessions/sender-keys are raw libsignal `RecordStructure` proto bytes (same
 wire format as zapo — no codec layer). Address strings carry rust's
-`<user>[:device]@<server>.0` form; `c.us` is normalized.
+`<user>[:device]@<server>.0` form. Rust looks phone numbers up under `c.us`, so
+that is what the adapter writes. The IR has `s.whatsapp.net`.
 
 The `whatsapp-rust/whatsapp.db` SQLite schema is documented in
 [`storages/sqlite-storage/migrations/`](https://github.com/jlucaso1/whatsapp-rust).
 The example at [`examples/wa-web-to-rust.ts`](examples/wa-web-to-rust.ts)
-shows a full wa-web → rust pipeline including diesel migration tracker
-population and `bincode::HashState` encoding.
+shows a full wa-web → rust pipeline.
 
 ## API
 
@@ -576,6 +735,8 @@ import {
     asBytes,
     ensurePrefixed33,
     stripPrefix33,
+    parseBaileysFileName, // 'session-123.0.json' → { type: 'session', id: '123.0' }
+    baileysFileName, // (type, id) → file name
 
     // IR types
     type WaSnapshot,
@@ -586,6 +747,7 @@ import {
     type LibId,
     type LibInput,
     type LibOutput,
+    type LibWriteOptions,
     type StoreAdapter,
     type AdapterCapabilities,
     type IrDomain
@@ -596,7 +758,7 @@ import {
 
 - `snapshot.toJSON(ir)` — portable lib-agnostic IR JSON (round-trips through
   `snapshot.fromJSON()`).
-- `snapshot.toJSON(lib, ir)` — JSON shape of a specific lib (`'baileys' |
+- `snapshot.toJSON(lib, ir, options?)` — JSON shape of a specific lib (`'baileys' |
 'wa-web' | 'whatsmeow' | 'whatsapp-rust'`). `baileys`/`wa-web` emit the
   `{type:'Buffer', data:'<base64>'}` convention; `whatsmeow`/`whatsapp-rust`
   emit raw base64 strings (matches Go's `base64.StdEncoding` and rust's
@@ -614,11 +776,13 @@ Since adapters operate on plain data shapes (not store interfaces), no
 I/O is required. The contract:
 
 ```ts
-interface StoreAdapter<TIn, TOut = TIn> {
+interface StoreAdapter<TIn, TOut = TIn, TOptions = unknown> {
     readonly id: LibId
     readonly capabilities: AdapterCapabilities
     toCanonical(input: TIn): WaSnapshot
-    fromCanonical(snapshot: WaSnapshot): TOut
+    fromCanonical(snapshot: WaSnapshot, options?: TOptions): TOut
+    // only when `options` can switch domains off
+    capabilitiesFor?(options?: TOptions): AdapterCapabilities
 }
 ```
 

@@ -339,6 +339,7 @@
         syncActionsRows,
         contactRows,
         tcTokenRows,
+        chatRows,
         deviceListRows,
         messageRows,
         userPrefsRows
@@ -348,6 +349,7 @@
         getModelTable('WAWebSchemaSyncActions', 'getSyncActionsTable'),
         getModelTable('WAWebSchemaContact_DO_NOT_USE_DIRECTLY', 'getContactTable'),
         getModelTable('WAWebSchemaOrphanTcToken', 'getOrphanTcTokenTable'),
+        getModelTable('WAWebSchemaChat', 'getChatTable'),
         getModelTable('WAWebSchemaDeviceList', 'getDeviceListTable'),
         getModelTable('WAWebSchemaMessage', 'getMessageTable'),
         getModelTable('WAWebSchemaUserPrefs', 'getUserPrefsTable')
@@ -460,21 +462,27 @@
             if (r.name) out.displayName = String(r.name)
             if (r.pushname) out.pushName = String(r.pushname)
             if (r.verifiedName) out.verifiedName = String(r.verifiedName)
+            // on a LID contact this is also where wa-web keeps the LID ↔ PN pair
             if (r.phoneNumber) out.phoneNumber = String(r.phoneNumber)
+            if (r.username) out.username = String(r.username)
             return out
         })
         .filter(Boolean)
 
-    // orphan-tc-token rows. `tcToken` is decrypted by the wrapper.
-    const privacyTokens = tcTokenRows
+    // Privacy tokens live on the `chat` rows. `orphan-tc-token` only has those
+    // of contacts without a chat. `tcToken` is decrypted by the wrapper.
+    const privacyTokens = [...tcTokenRows, ...chatRows]
         .map((r) => {
-            if (!r.chatId) return null
+            const jid = r.chatId ?? r.id
             const token = toUint8(r.tcToken)
-            if (!token) return null
+            if (!jid || !token) return null
             return {
-                jid: String(r.chatId),
+                jid: String(jid),
                 token: bufWrap(token),
-                timestampMs: (r.tcTokenTimestamp ?? 0) * 1000
+                timestampMs: (r.tcTokenTimestamp ?? 0) * 1000,
+                ...(r.tcTokenSenderTimestamp
+                    ? { senderTimestampMs: r.tcTokenSenderTimestamp * 1000 }
+                    : {})
             }
         })
         .filter(Boolean)

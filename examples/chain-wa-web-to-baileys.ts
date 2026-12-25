@@ -16,7 +16,7 @@
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
-import type { BaileysAuthSnapshot } from '@adapters/baileys'
+import { type BaileysAuthSnapshot, baileysFileName, type BaileysKeyType } from '@adapters/baileys'
 import type { WaWebSnapshot } from '@adapters/wa-web'
 import { snapshot } from '@api'
 import { bufferJsonReplacer, bufferJsonReviver } from '@codec/buffer-json'
@@ -36,9 +36,8 @@ function writeBaileysMultiFile(dir: string, out: BaileysAuthSnapshot): void {
     for (const [type, dict] of Object.entries(out.keys ?? {})) {
         for (const [id, value] of Object.entries(dict ?? {})) {
             if (!value) continue
-            const safe = id.replace(/\//g, '__').replace(/:/g, '-')
             writeFileSync(
-                join(dir, `${type}-${safe}.json`),
+                join(dir, baileysFileName(type as BaileysKeyType, id)),
                 JSON.stringify(value, bufferJsonReplacer, 2),
                 'utf-8'
             )

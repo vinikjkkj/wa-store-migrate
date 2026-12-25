@@ -92,13 +92,16 @@ async function main(): Promise<void> {
             threads: 'sqlite',
             contacts: 'sqlite',
             privacyToken: 'sqlite'
-        }
+        },
+        cacheProviders: { deviceList: 'sqlite', messageSecret: 'sqlite' }
     })
 
     console.log('[step 3] pre-populating store with the migrated session…')
     const session = store.session(SESSION_ID)
 
     await session.auth.save(zapoData.credentials)
+    await session.signal.setRegistrationInfo(zapoData.credentials.registrationInfo)
+    await session.signal.setSignedPreKey(zapoData.credentials.signedPreKey)
 
     for (const pk of zapoData.preKeys ?? []) await session.preKey.putPreKey(pk)
 
@@ -137,6 +140,15 @@ async function main(): Promise<void> {
 
     if (zapoData.deviceLists && zapoData.deviceLists.length > 0) {
         await session.deviceList.upsertUserDevicesBatch(zapoData.deviceLists)
+    }
+    if (zapoData.contacts?.length) await session.contacts.upsertBatch(zapoData.contacts)
+    if (zapoData.messageSecrets?.length) {
+        await session.messageSecret.setBatch(
+            zapoData.messageSecrets.map(({ messageId, secret, senderJid }) => ({
+                messageId,
+                entry: { secret, senderJid }
+            }))
+        )
     }
 
     console.log('[step 3] ✓ store populated; starting client…')

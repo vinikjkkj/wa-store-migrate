@@ -139,6 +139,46 @@ function readWhatsmeowDb(dbPath: string, deviceIndex: number): WhatsmeowSnapshot
         valueMac: new Uint8Array(r.value_mac)
     }))
 
+    const rows = (sql: string) => db.prepare(sql).all(ourJid) as any[]
+    const contacts = rows('SELECT * FROM whatsmeow_contacts WHERE our_jid = ?').map((r) => ({
+        jid: r.their_jid,
+        ...(r.first_name ? { firstName: r.first_name } : {}),
+        ...(r.full_name ? { fullName: r.full_name } : {}),
+        ...(r.push_name ? { pushName: r.push_name } : {}),
+        ...(r.business_name ? { businessName: r.business_name } : {})
+    }))
+    const privacyTokens = rows('SELECT * FROM whatsmeow_privacy_tokens WHERE our_jid = ?').map(
+        (r) => ({
+            userJid: r.their_jid,
+            token: new Uint8Array(r.token),
+            timestampS: r.timestamp,
+            // schema v12+
+            ...(r.sender_timestamp ? { senderTimestampS: r.sender_timestamp } : {})
+        })
+    )
+    const messageSecrets = rows('SELECT * FROM whatsmeow_message_secrets WHERE our_jid = ?').map(
+        (r) => ({
+            chatJid: r.chat_jid,
+            senderJid: r.sender_jid,
+            messageId: r.message_id,
+            key: new Uint8Array(r.key)
+        })
+    )
+    // shared by all devices in the database
+    const lidMappings = db.prepare('SELECT lid, pn FROM whatsmeow_lid_map').all() as {
+        lid: string
+        pn: string
+    }[]
+    // schema v14+
+    const hasSalt = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'whatsmeow_nct_salt'")
+        .get()
+    const nctSalt = hasSalt
+        ? (rows('SELECT salt FROM whatsmeow_nct_salt WHERE our_jid = ?')[0]?.salt as
+              | Buffer
+              | undefined)
+        : undefined
+
     db.close()
 
     return {
@@ -168,7 +208,9 @@ function readWhatsmeowDb(dbPath: string, deviceIndex: number): WhatsmeowSnapshot
             meJid: ourJid,
             ...(dev.lid ? { meLid: dev.lid as string } : {}),
             ...(dev.facebook_uuid ? { facebookUuid: dev.facebook_uuid as string } : {}),
-            initialized: true
+            initialized: true,
+            ...(dev.lid_migration_ts ? { lidMigrationTs: dev.lid_migration_ts as number } : {}),
+            ...(nctSalt ? { nctSalt: new Uint8Array(nctSalt) } : {})
         },
         preKeys,
         identities,
@@ -176,7 +218,11 @@ function readWhatsmeowDb(dbPath: string, deviceIndex: number): WhatsmeowSnapshot
         senderKeys,
         appStateSyncKeys,
         appStateVersions,
-        appStateMutationMacs
+        appStateMutationMacs,
+        contacts,
+        privacyTokens,
+        messageSecrets,
+        lidMappings
     }
 }
 

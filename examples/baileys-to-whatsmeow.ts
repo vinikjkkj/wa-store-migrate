@@ -12,7 +12,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
-import type { BaileysAuthSnapshot } from '@adapters/baileys'
+import { type BaileysAuthSnapshot, parseBaileysFileName } from '@adapters/baileys'
 import { bufferJsonReviver } from '@codec/buffer-json'
 import { migrate } from '@migrate'
 
@@ -25,15 +25,13 @@ function loadAuthState(): BaileysAuthSnapshot {
     const creds = JSON.parse(credsRaw, bufferJsonReviver)
     const keys: Record<string, Record<string, unknown>> = {}
     for (const f of files) {
-        if (f === 'creds.json') continue
-        const m = /^([a-z-]+)-(.+)\.json$/i.exec(f)
-        if (!m) continue
-        const id = m[2]!.replace(/__/g, '/').replace(/-/g, ':')
+        // null for creds.json, `.bak`/`.tmp` files and unknown record types
+        const name = parseBaileysFileName(f)
+        if (!name) continue
         try {
             const text = readFileSync(join(BAILEYS_DIR, f), 'utf-8')
             const value = JSON.parse(text, bufferJsonReviver)
-            if (!keys[m[1]!]) keys[m[1]!] = {}
-            keys[m[1]!]![id] = value
+            ;(keys[name.type] ??= {})[name.id] = value
         } catch {
             /* skip */
         }
