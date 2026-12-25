@@ -44,7 +44,7 @@ describe('IR', () => {
     })
 
     test('sessions a library has no place for are reported', () => {
-        const { state } = storeFixture<'baileys'>('baileys-7.3.0-sqlite')
+        const { state } = storeFixture<'baileys'>('baileys-7.3.1-sqlite')
         const dropped = (to: 'zapo' | 'whatsmeow' | 'baileys', writeOptions?: never): unknown =>
             migrate({ from: 'baileys', to, data: state, ...(writeOptions ? { writeOptions } : {}) })
                 .losses.filter((l) => l.domain === 'sessions' && l.severity === 'drop')

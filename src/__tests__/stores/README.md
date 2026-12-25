@@ -9,7 +9,7 @@ client connected to WhatsApp.
 | --------------------------- | -------------------------------------------------------- | ----------------------- |
 | `baileys-6.7.24-lid.json`   | npm `baileys` 6.7.24, contacts addressed by LID          | `useMultiFileAuthState` |
 | `baileys-7.0.2.json`        | npm `baileys` 7.0.2 (libsignal-node)                     | `useMultiFileAuthState` |
-| `baileys-7.3.0-sqlite.json` | npm `baileys` 7.3.0 (WebAssembly core)                   | `useSqliteAuthState`    |
+| `baileys-7.3.1-sqlite.json` | npm `baileys` 7.3.1 (WebAssembly core)                   | `useSqliteAuthState`    |
 | `whatsapp-rust-0.6.0.json`  | `whatsapp-rust` 0.6.0                                    | `SqliteStore`           |
 | `whatsapp-rust-0.9.0.json`  | `whatsapp-rust` 0.9.0                                    | `SqliteStore`           |
 | `whatsmeow-2026-12.json`    | `go.mau.fi/whatsmeow` v0.0.0-20261222190848-64f7de68a738 | `sqlstore` (sqlite)     |
@@ -26,7 +26,7 @@ library's own encrypt and decrypt functions:
 - `a` wrote to `c` and got no answer.
 - `d` wrote to `a` and got no answer. `a` knows `d` only by phone number.
 - `a`, `b` and `c` wrote in a group, and `b` changed its sender key halfway.
-- In Baileys 7.3.0 `c` also has a status session with `a`.
+- In Baileys 7.3.1 `c` also has a status session with `a`.
 
 App-state keys, privacy tokens, device lists, LID pairs, contacts and message
 secrets were then stored with the library's own functions, as far as it has

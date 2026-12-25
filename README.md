@@ -59,7 +59,7 @@ the data itself.
 
 | Library         | Versions                                                         |
 | --------------- | ---------------------------------------------------------------- |
-| `baileys`       | 6.7.21 to 6.7.24, 7.0.0-rc.9 to 7.3.0                            |
+| `baileys`       | 6.7.21 to 6.7.24, 7.0.0-rc.9 to 7.3.1                            |
 | `whatsmeow`     | schema v11 to v16 (May to December 2026); HyperMeow up to v22    |
 | `whatsapp-rust` | 0.6 to 0.9                                                       |
 | `zapo`          | `zapo-js` 0.3 to 1.14                                            |

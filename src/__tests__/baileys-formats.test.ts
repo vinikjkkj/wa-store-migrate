@@ -31,7 +31,7 @@ function rewrite(name: string, targetVersion?: '6' | '7'): BaileysAuthSnapshot {
 }
 
 describe('baileys file names', () => {
-    // names Baileys 6.7.24 and 7.3.0 gave their files
+    // names Baileys 6.7.24 and 7.3.1 gave their files
     const cases = [
         ['pre-key-12.json', 'pre-key', '12'],
         ['session-900000000000102_1.0.json', 'session', '900000000000102_1.0'],
@@ -81,7 +81,7 @@ describe('baileys reader', () => {
     })
 
     test('7.1+: rows that are libsignal protobufs instead of JSON', () => {
-        const { state } = storeFixture<'baileys'>('baileys-7.3.0-sqlite')
+        const { state } = storeFixture<'baileys'>('baileys-7.3.1-sqlite')
         const ir = baileysAdapter.toCanonical(state)
         const native: BaileysAuthSnapshot = {
             creds: state.creds,
@@ -109,7 +109,7 @@ describe('baileys reader', () => {
     })
 
     test('7.2+: status sessions and message secrets', () => {
-        const { state } = storeFixture<'baileys'>('baileys-7.3.0-sqlite')
+        const { state } = storeFixture<'baileys'>('baileys-7.3.1-sqlite')
         const ir = baileysAdapter.toCanonical(state)
         assert.equal(ir.sessions.get('900000000000103@lid:7#status')?.address.scope, 'status')
         assert.ok(ir.sessions.has('900000000000103@lid:7'))
