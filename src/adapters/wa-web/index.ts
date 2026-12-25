@@ -10,6 +10,7 @@ import {
     irGroupSenderKey,
     type IrIdentity,
     type IrPreKey,
+    type IrServer,
     type IrSignedPreKey,
     type WaSnapshot
 } from '@ir'
@@ -214,7 +215,7 @@ function jidToAddr(jid: string, device: number): IrAddress {
         if (Number.isFinite(parsed)) waDevice = parsed
         head = head.slice(0, colon)
     }
-    const out: { user: string; device: number; server?: 'lid' | 's.whatsapp.net' } = {
+    const out: { user: string; device: number; server?: IrServer } = {
         user: head,
         device: waDevice ?? device
     }

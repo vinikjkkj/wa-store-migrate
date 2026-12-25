@@ -2,7 +2,7 @@
 // lookups and IR serialization so callers don't import adapter objects or
 // touch Map/Uint8Array plumbing directly.
 
-import { ADAPTERS, type LibInput, type LibOutput } from '@adapters/registry'
+import { ADAPTERS, type LibInput, type LibOutput, type LibWriteOptions } from '@adapters/registry'
 import { encodeBufferJson, encodeBytesAsBase64 } from '@codec/buffer-json'
 import { buildSnapshot, type BuildSnapshotInit, type SnapshotBuilder } from '@ir/builder'
 import { snapshotFromJson, snapshotToJson, type WaSnapshotJson } from '@ir/json'
@@ -20,11 +20,11 @@ function from<L extends LibId>(lib: L, data: LibInput<L>): WaSnapshot {
     return adapter.toCanonical(data)
 }
 
-function to<L extends LibId>(lib: L, ir: WaSnapshot): LibOutput<L> {
+function to<L extends LibId>(lib: L, ir: WaSnapshot, options?: LibWriteOptions<L>): LibOutput<L> {
     const adapter = ADAPTERS[lib] as unknown as {
-        fromCanonical: (s: WaSnapshot) => LibOutput<L>
+        fromCanonical: (s: WaSnapshot, o?: LibWriteOptions<L>) => LibOutput<L>
     }
-    return adapter.fromCanonical(ir)
+    return adapter.fromCanonical(ir, options)
 }
 
 function build(init: BuildSnapshotInit): SnapshotBuilder {
@@ -33,13 +33,18 @@ function build(init: BuildSnapshotInit): SnapshotBuilder {
 
 // toJSON: lib-agnostic IR wire format, or lib-specific JSON shape.
 function toJSON(ir: WaSnapshot): WaSnapshotJson
-function toJSON<L extends JsonSerializableLib>(lib: L, ir: WaSnapshot): LibOutput<L>
+function toJSON<L extends JsonSerializableLib>(
+    lib: L,
+    ir: WaSnapshot,
+    options?: LibWriteOptions<L>
+): LibOutput<L>
 function toJSON(
     arg1: WaSnapshot | JsonSerializableLib,
-    arg2?: WaSnapshot
+    arg2?: WaSnapshot,
+    options?: LibWriteOptions<JsonSerializableLib>
 ): WaSnapshotJson | LibOutput<JsonSerializableLib> {
     if (typeof arg1 === 'string') {
-        const libOut = to(arg1, arg2 as WaSnapshot)
+        const libOut = to(arg1, arg2 as WaSnapshot, options)
         return BUFFER_JSON_LIBS.has(arg1) ? encodeBufferJson(libOut) : encodeBytesAsBase64(libOut)
     }
     return snapshotToJson(arg1)

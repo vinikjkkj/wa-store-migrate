@@ -64,14 +64,15 @@ export function validateSnapshot(snap: WaSnapshot): readonly ValidationIssue[] {
         checkBytes(issues, 'identity.advSecretKey', id.advSecretKey, ADV_SECRET_SIZE)
     }
 
+    // libsignal clients pick 14 bits, whatsmeow and whatsapp-rust 32
     if (
         !Number.isInteger(id.registrationId) ||
         id.registrationId < 0 ||
-        id.registrationId > 0x3fff
+        id.registrationId > 0xffffffff
     ) {
         issues.push({
             path: 'identity.registrationId',
-            message: `expected 14-bit unsigned integer, got ${id.registrationId}`
+            message: `expected 32-bit unsigned integer, got ${id.registrationId}`
         })
     }
 

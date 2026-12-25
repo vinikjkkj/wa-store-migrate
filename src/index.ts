@@ -9,13 +9,16 @@ export type {
     IrGroupSender,
     IrIdentity,
     IrKeyPair,
+    IrLidMapping,
     IrLTHashState,
     IrMessageSecret,
     IrPreKey,
     IrPrivacyToken,
     IrSenderKeyDistribution,
     IrSenderKeyRecord,
+    IrServer,
     IrSessionRecord,
+    IrSessionScope,
     IrSignedIdentity,
     IrSignedPreKey,
     LibId,
@@ -28,6 +31,7 @@ export {
     emptySnapshot,
     irAddressKey,
     irGroupSenderKey,
+    parseIrAddressKey,
     validateSnapshot
 } from '@ir'
 export type { ValidationIssue } from '@ir'
@@ -41,7 +45,7 @@ export type {
 } from '@migrate'
 export { migrate, planLosses } from '@migrate'
 
-export type { LibInput, LibOutput, LibShapeMap } from '@adapters/registry'
+export type { LibInput, LibOutput, LibShapeMap, LibWriteOptions } from '@adapters/registry'
 export { ADAPTERS } from '@adapters/registry'
 
 export type { JsonSerializableLib, WaSnapshotJson } from '@api'
@@ -80,8 +84,8 @@ export {
     toLibsignalAddress
 } from '@codec'
 
-export { baileysAdapter } from '@adapters/baileys'
-export { zapoAdapter } from '@adapters/zapo'
-export { whatsmeowAdapter } from '@adapters/whatsmeow'
-export { waWebAdapter } from '@adapters/wa-web'
-export { whatsappRustAdapter } from '@adapters/whatsapp-rust'
+export { baileysAdapter, type BaileysAuthSnapshot } from '@adapters/baileys'
+export { zapoAdapter, type ZapoStoreSnapshot } from '@adapters/zapo'
+export { whatsmeowAdapter, type WhatsmeowSnapshot } from '@adapters/whatsmeow'
+export { waWebAdapter, type WaWebSnapshot } from '@adapters/wa-web'
+export { whatsappRustAdapter, type WhatsappRustSnapshot } from '@adapters/whatsapp-rust'

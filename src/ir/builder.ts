@@ -10,6 +10,7 @@ import {
     type IrContact,
     type IrDeviceList,
     type IrIdentity,
+    type IrLidMapping,
     type IrLTHashState,
     type IrMessageSecret,
     type IrPreKey,
@@ -96,6 +97,11 @@ export class SnapshotBuilder {
 
     addDeviceList(list: IrDeviceList): this {
         this.snap.deviceLists.set(list.userJid, list)
+        return this
+    }
+
+    addLidMapping(mapping: IrLidMapping): this {
+        this.snap.lidMappings.set(mapping.lid, mapping)
         return this
     }
 

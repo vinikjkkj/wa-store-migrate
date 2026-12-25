@@ -1,5 +1,5 @@
-export type { IrAddress, IrGroupSender } from './address.js'
-export { irAddressKey, irGroupSenderKey } from './address.js'
+export type { IrAddress, IrGroupSender, IrServer, IrSessionScope } from './address.js'
+export { irAddressKey, irGroupSenderKey, parseIrAddressKey } from './address.js'
 export type { IrSenderKeyRecord, IrSessionRecord } from './session.js'
 export type {
     IrAppStateSyncKey,
@@ -7,6 +7,7 @@ export type {
     IrDeviceList,
     IrIdentity,
     IrKeyPair,
+    IrLidMapping,
     IrLTHashState,
     IrMessageSecret,
     IrPreKey,

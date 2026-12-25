@@ -10,6 +10,7 @@ import {
     type IrIdentity,
     type IrLTHashState,
     type IrPreKey,
+    type IrServer,
     type IrSignedPreKey,
     type WaSnapshot
 } from '@ir'
@@ -89,11 +90,7 @@ function fingerprintFromBytes(bytes: Uint8Array | undefined) {
 }
 
 // whatsmeow keys its stores by `<user>[_<agent>]:<device>` (agent=1 for LID).
-function formatWhatsmeowAddr(addr: {
-    user: string
-    device: number
-    server?: 'lid' | 's.whatsapp.net'
-}): string {
+function formatWhatsmeowAddr(addr: { user: string; device: number; server?: IrServer }): string {
     const isLid = addr.server === 'lid'
     const signalUser = isLid ? `${addr.user}_1` : addr.user
     return `${signalUser}:${addr.device}`

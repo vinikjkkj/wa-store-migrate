@@ -27,6 +27,17 @@ export interface LibShapeMap {
     'whatsapp-rust': WhatsappRustSnapshot
 }
 
+/** Options of `fromCanonical` per library. Libraries with one format have none. */
+export interface LibWriteOptionsMap {
+    baileys: Record<string, never>
+    zapo: Record<string, never>
+    'wa-web': Record<string, never>
+    whatsmeow: Record<string, never>
+    'whatsapp-rust': Record<string, never>
+}
+
+export type LibWriteOptions<L extends LibId> = LibWriteOptionsMap[L]
+
 export type LibInput<L extends LibId> = LibShapeMap[L]
 export type LibOutput<L extends LibId> = LibShapeMap[L]
 
