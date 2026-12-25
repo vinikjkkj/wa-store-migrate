@@ -201,6 +201,19 @@ describe('baileys writer', () => {
         }
     })
 
+    test('bytes inside sender keys are base64 text, the only form 7.0.x takes', () => {
+        const { keys } = rewrite('whatsapp-rust-0.9.0')
+        const row = keys['sender-key']?.[`${GROUP}::900000000000102_1::0`] as Uint8Array
+        const states = JSON.parse(Buffer.from(row).toString()) as Array<{
+            senderChainKey: { seed: { type: string; data: unknown } }
+        }>
+        assert.equal(states.length, 2)
+        for (const { senderChainKey } of states) {
+            assert.equal(senderChainKey.seed.type, 'Buffer')
+            assert.equal(typeof senderChainKey.seed.data, 'string')
+        }
+    })
+
     test('the replacer turns Buffers into base64 as well', () => {
         assert.equal(
             JSON.stringify({ key: Buffer.from([1, 2, 3]) }, bufferJsonReplacer),

@@ -95,4 +95,9 @@ export {
 export { zapoAdapter, type ZapoStoreSnapshot } from '@adapters/zapo'
 export { whatsmeowAdapter, type WhatsmeowSnapshot } from '@adapters/whatsmeow'
 export { waWebAdapter, type WaWebSnapshot } from '@adapters/wa-web'
-export { whatsappRustAdapter, type WhatsappRustSnapshot } from '@adapters/whatsapp-rust'
+export {
+    whatsappRustAdapter,
+    type WhatsappRustInput,
+    type WhatsappRustSnapshot,
+    type WhatsappRustWriteOptions
+} from '@adapters/whatsapp-rust'

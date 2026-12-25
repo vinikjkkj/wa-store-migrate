@@ -1,37 +1,59 @@
+import { createPrivateKey, createPublicKey } from 'node:crypto'
+
+import { decodeAppStateFingerprint, encodeAppStateFingerprint } from 'zapo-js/appstate'
 import { proto } from 'zapo-js/proto'
 
 import type { AdapterCapabilities, IrDomain, StoreAdapter } from '@adapter'
-import { normalizeWaJid, normalizeWaServer, parseLibsignalAddress } from '@codec/address'
+import {
+    joinWaJid,
+    normalizeWaJid,
+    normalizeWaServer,
+    parseIdentityKey,
+    parseLibsignalAddress,
+    splitWaJid,
+    waUser
+} from '@codec/address'
+import { stripPrefix33 } from '@codec/bytes'
+import { ownSenderKeyIds, preKeyCounters } from '@codec/own-keys'
+import {
+    decodeSenderKeyStates,
+    deriveMissingMessageKeys,
+    encodeSenderKeyStates,
+    type SenderKeyState,
+    withSeededSenderKeys
+} from '@codec/signal'
 import {
     emptySnapshot,
     type IrAddress,
     irAddressKey,
     type IrAppStateSyncKey,
-    type IrDeviceList,
     type IrGroupSender,
     irGroupSenderKey,
     type IrIdentity,
+    type IrKeyPair,
     type IrLTHashState,
     type IrPreKey,
-    type IrPrivacyToken,
+    type IrSessionScope,
     type IrSignedPreKey,
-    type WaSnapshot
+    type WaSnapshot,
+    type WaSnapshotMutable
 } from '@ir'
 
-import { decodeRustHashState, encodeRustHashState } from './bincode.js'
 import type {
     WhatsappRustAppStateMutationMacRow,
     WhatsappRustAppStateVersionRow,
     WhatsappRustDevice,
     WhatsappRustDeviceRegistryRow,
     WhatsappRustIdentityRow,
+    WhatsappRustInput,
     WhatsappRustPreKeyRow,
-    WhatsappRustSenderKeyDeviceRow,
     WhatsappRustSenderKeyRow,
     WhatsappRustSessionRow,
     WhatsappRustSnapshot,
-    WhatsappRustTcTokenRow
+    WhatsappRustTcTokenRow,
+    WhatsappRustWriteOptions
 } from './types.js'
+import { decodeStateData, decodeSyncKeyData, encodeStateData, encodeSyncKeyData } from './wire.js'
 
 const READ: ReadonlySet<IrDomain> = new Set<IrDomain>([
     'identity',
@@ -43,18 +65,25 @@ const READ: ReadonlySet<IrDomain> = new Set<IrDomain>([
     'appStateSyncKeys',
     'appStateVersions',
     'privacyTokens',
-    'deviceLists'
+    'deviceLists',
+    'senderKeyDistributions',
+    'lidMappings',
+    'messageSecrets'
 ])
 
 const WRITE: ReadonlySet<IrDomain> = READ
 
-// `app_state_versions.state_data` is bincode `HashState`. We re-encode it
-// from `(version, hash)` only — `index_value_map` rides in the separate
-// `app_state_mutation_macs` table and rust never populates the in-struct
+// `app_state_versions.state_data` holds a `HashState`. We re-encode it from `(version, hash)`
+// only — `index_value_map` rides in the separate `app_state_mutation_macs` table and rust never populates the in-struct
 // map anyway. Flag the version+hash-only round-trip as lossy.
 const LOSSY: ReadonlySet<IrDomain> = new Set<IrDomain>(['appStateVersions'])
 
-const capabilities: AdapterCapabilities = { read: READ, write: WRITE, lossy: LOSSY }
+const capabilities: AdapterCapabilities = {
+    read: READ,
+    write: WRITE,
+    lossy: LOSSY,
+    sessionScopes: new Set(['status', 'pq'])
+}
 
 // rust signal-address strings end in a literal `.0` suffix
 // (`append_device_suffix` with `SIGNAL_DEVICE_ID = 0`). The actual device
@@ -67,7 +96,14 @@ function rustAddrToIr(addr: string): IrAddress {
     // After stripping `.0`, the form is `<user>[:<device>]@<server>` —
     // a WhatsApp-style JID, NOT a libsignal address. parseLibsignalAddress
     // chokes on the inner `:device` separator, so we parse directly.
-    const stripped = stripRustDeviceSuffix(addr)
+    let stripped = stripRustDeviceSuffix(addr)
+    // `<user>@lid_status.0` and `<user>@lid_pq.0` are separate sessions of a device
+    let scope: IrSessionScope | undefined
+    const scoped = /_(status|pq)$/.exec(stripped)
+    if (scoped) {
+        scope = scoped[1] as IrSessionScope
+        stripped = stripped.slice(0, scoped.index)
+    }
     const at = stripped.lastIndexOf('@')
     if (at < 0) {
         // No `@` — fall back to the libsignal parser (handles bare user.dev).
@@ -90,13 +126,15 @@ function rustAddrToIr(addr: string): IrAddress {
         device = d
         head = head.slice(0, colon)
     }
-    return { user: head, device, server }
+    return { user: head, device, server, ...(scope ? { scope } : {}) }
 }
 
+// Rust's signal addresses spell the phone-number server `c.us`, unlike its JIDs.
 function irAddrToRust(addr: IrAddress): string {
-    const server = addr.server ?? 's.whatsapp.net'
-    const dev = addr.device !== 0 ? `:${addr.device}` : ''
-    return `${addr.user}${dev}@${server}.0`
+    const server =
+        addr.server === undefined || addr.server === 's.whatsapp.net' ? 'c.us' : addr.server
+    const scope = addr.scope ? `_${addr.scope}` : ''
+    return `${joinWaJid(addr.user, addr.device, server)}${scope}.0`
 }
 
 function parseRustSenderAddress(addr: string): {
@@ -114,11 +152,203 @@ function parseRustSenderAddress(addr: string): {
     return { groupId, sender: rustAddrToIr(senderRaw) }
 }
 
-function composeRustSenderAddress(groupId: string, sender: IrAddress): string {
-    // rust normalizes sender to bare at decode (`to_non_ad()` in message.rs).
-    // Device tracking lives in `sender_key_devices` separately.
-    const bare: IrAddress = { ...sender, device: 0 }
-    return `${groupId}:${irAddrToRust(bare)}`
+function bareSender(sender: IrAddress): IrAddress {
+    return { ...sender, device: 0 }
+}
+
+// `prekeys.key` is an encoded `PreKeyRecordStructure`. Rust also accepts a bare
+// private key, and wa-store-migrate <= 0.1.2 told people to store `priv || pub`.
+function decodePreKeyRecord(record: Uint8Array, keyId: number): IrKeyPair {
+    if (record.length === 64) {
+        return { privKey: record.slice(0, 32), pubKey: record.slice(32) }
+    }
+    const decoded =
+        record.length === 32
+            ? { privateKey: record, publicKey: undefined }
+            : proto.PreKeyRecordStructure.decode(record)
+    const privKey = decoded.privateKey
+    if (privKey?.length !== 32) {
+        throw new Error(`whatsapp-rust pre-key ${keyId}: record has no 32-byte private key`)
+    }
+    const pubKey = decoded.publicKey?.length ? decoded.publicKey : publicKeyFor(privKey)
+    return { privKey, pubKey: stripPrefix33(pubKey, `preKeys[${keyId}].publicKey`) }
+}
+
+const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')
+
+function publicKeyFor(privKey: Uint8Array): Uint8Array {
+    const key = createPrivateKey({
+        key: Buffer.concat([X25519_PKCS8_PREFIX, privKey]),
+        format: 'der',
+        type: 'pkcs8'
+    })
+    const spki = createPublicKey(key).export({ format: 'der', type: 'spki' })
+    return new Uint8Array(spki.subarray(spki.length - 32))
+}
+
+function encodePreKeyRecord(keyId: number, keyPair: IrKeyPair): Uint8Array {
+    return proto.PreKeyRecordStructure.encode({
+        id: keyId,
+        // without the type byte: 0.6 refuses a 33-byte key here
+        publicKey: stripPrefix33(keyPair.pubKey, `preKeys[${keyId}].pubKey`),
+        privateKey: keyPair.privKey
+    }).finish()
+}
+
+// `device_id` is what rust writes; `id` is what wa-store-migrate <= 0.1.2 wrote.
+function parseDevicesJson(json: string): number[] {
+    let parsed: unknown
+    try {
+        parsed = JSON.parse(json)
+    } catch {
+        return []
+    }
+    if (!Array.isArray(parsed)) return []
+    return (parsed as Array<number | { device_id?: number; id?: number } | null>).map((d) =>
+        typeof d === 'number' ? d : (d?.device_id ?? d?.id ?? 0)
+    )
+}
+
+/**
+ * Rust 0.6 and 0.7 file the sender keys of all devices of a person under the
+ * bare user, one state per device. 0.8 and later use one row per device. This
+ * turns both into one entry per device.
+ */
+function addSenderKeys(snap: WaSnapshotMutable, input: WhatsappRustInput): void {
+    const rows: Array<{ groupSender: IrGroupSender; record: Uint8Array }> = []
+    for (const sk of input.senderKeys ?? []) {
+        const groupSender = parseRustSenderAddress(sk.address)
+        if (groupSender) rows.push({ groupSender, record: sk.record })
+    }
+    const own = new Set(
+        [input.device.pn, input.device.lid].flatMap((jid) => (jid ? [waUser(jid)] : []))
+    )
+    const perDevice = rows.some(
+        ({ groupSender: { sender } }) => sender.device !== 0 && !own.has(sender.user)
+    )
+
+    // Key ids every companion device is known to use, so that the row of a
+    // primary device made up of them can be told from a real one.
+    const companionKeyIds = new Map<string, Set<number>>()
+    for (const { groupSender, record } of rows) {
+        if (groupSender.sender.device === 0) continue
+        const k = irGroupSenderKey({ ...groupSender, sender: bareSender(groupSender.sender) })
+        const ids = companionKeyIds.get(k) ?? new Set<number>()
+        for (const s of decodeSenderKeyStates(record)) ids.add(s.keyId)
+        companionKeyIds.set(k, ids)
+    }
+
+    const knownDevices = new Map<string, Map<string, IrAddress>>()
+    const know = (addr: IrAddress): void => {
+        const user = irAddressKey(bareSender(addr))
+        const list = knownDevices.get(user) ?? new Map<string, IrAddress>()
+        list.set(irAddressKey(addr), addr)
+        knownDevices.set(user, list)
+    }
+    if (!perDevice) {
+        for (const { address } of snap.sessions.values()) if (!address.scope) know(address)
+        for (const row of input.senderKeyDevices ?? []) {
+            const { user, device, server } = splitWaJid(row.deviceJid)
+            const domain = normalizeWaServer(server)
+            if (domain) know({ user, device, server: domain })
+        }
+    }
+
+    for (const { groupSender, record } of rows) {
+        const { groupId, sender } = groupSender
+        const add = (device: IrAddress): void => {
+            const entry = { groupId, sender: device }
+            snap.senderKeys.set(irGroupSenderKey(entry), {
+                groupSender: entry,
+                record: { proto: record }
+            })
+        }
+        if (sender.device !== 0 || own.has(sender.user)) {
+            add(sender)
+            continue
+        }
+        const companions = companionKeyIds.get(irGroupSenderKey(groupSender))
+        if (companions) {
+            const states = decodeSenderKeyStates(record)
+            if (states.length > 0 && states.every((s) => companions.has(s.keyId))) continue
+        }
+        add(sender)
+        if (perDevice) continue
+        for (const device of knownDevices.get(irAddressKey(sender))?.values() ?? []) add(device)
+    }
+}
+
+/**
+ * `tc_tokens.jid` and `device_registry.user_id` are users without a server: the
+ * LID when it is known, or else the phone number.
+ */
+function bareUserResolver(snap: WaSnapshot): (id: string) => string {
+    const lids = new Set(snap.lidMappings.keys())
+    for (const { address } of snap.sessions.values()) {
+        if (address.server === 'lid') lids.add(address.user)
+    }
+    return (id) => {
+        const { user, server } = splitWaJid(id)
+        const isLid = lids.has(user) || user.length >= 14
+        return joinWaJid(user, 0, server || (isLid ? 'lid' : 's.whatsapp.net'))
+    }
+}
+
+/** Privacy tokens by the user Rust looks them up with. The newest one wins. */
+function tcTokenRows(snap: WaSnapshot): WhatsappRustTcTokenRow[] {
+    const lidOf = new Map([...snap.lidMappings.values()].map(({ lid, pn }) => [pn, lid]))
+    const rows = new Map<string, WhatsappRustTcTokenRow>()
+    for (const t of snap.privacyTokens.values()) {
+        if (!t.token?.length) continue
+        const { user, server } = splitWaJid(t.jid)
+        const jid = (server === 'lid' ? undefined : lidOf.get(user)) ?? user
+        const tokenTimestamp = Math.floor((t.timestampMs ?? 0) / 1000)
+        const known = rows.get(jid)
+        if (known && known.tokenTimestamp >= tokenTimestamp) continue
+        rows.set(jid, {
+            jid,
+            token: t.token,
+            tokenTimestamp,
+            ...(t.senderTimestampMs !== undefined
+                ? { senderTimestamp: Math.floor(t.senderTimestampMs / 1000) }
+                : {})
+        })
+    }
+    return [...rows.values()]
+}
+
+/** One row per device for 0.8+, and one per person with the states of all devices for 0.6 and 0.7. */
+function senderKeyRows(snap: WaSnapshot): WhatsappRustSenderKeyRow[] {
+    const own = new Set(
+        [snap.identity.meJid, snap.identity.meLid].flatMap((jid) => (jid ? [waUser(jid)] : []))
+    )
+    const rows = new Map<string, Uint8Array>()
+    const people = new Map<string, Array<{ device: number; states: SenderKeyState[] }>>()
+    for (const { groupSender, record } of snap.senderKeys.values()) {
+        const { groupId, sender } = groupSender
+        const proto = withSeededSenderKeys(record.proto)
+        rows.set(`${groupId}:${irAddrToRust(sender)}`, proto)
+        if (own.has(sender.user)) continue
+        const bare = `${groupId}:${irAddrToRust(bareSender(sender))}`
+        const devices = people.get(bare) ?? []
+        devices.push({ device: sender.device, states: decodeSenderKeyStates(proto) })
+        people.set(bare, devices)
+    }
+    for (const [address, devices] of people) {
+        if (devices.every((d) => d.device === 0)) continue
+        devices.sort((a, b) => a.device - b.device)
+        const merged = new Map<number, SenderKeyState>()
+        const depth = Math.max(...devices.map((d) => d.states.length))
+        // current state of every device first, the older ones after them
+        for (let i = 0; i < depth; i += 1) {
+            for (const { states } of devices) {
+                const state = states[i]
+                if (state && !merged.has(state.keyId)) merged.set(state.keyId, state)
+            }
+        }
+        rows.set(address, encodeSenderKeyStates([...merged.values()]))
+    }
+    return [...rows].map(([address, record]) => ({ address, record }))
 }
 
 // rust packs the ADV signed identity into a single `AdvSignedDeviceIdentity`
@@ -156,7 +386,7 @@ function encodeAdvSignedDeviceIdentity(signedIdentity: {
     return proto.ADVSignedDeviceIdentity.encode(signedIdentity).finish()
 }
 
-function identityFromDevice(input: WhatsappRustSnapshot): IrIdentity {
+function identityFromDevice(input: WhatsappRustInput): IrIdentity {
     const d = input.device
     const decodedAccount = d.account ? decodeAdvSignedDeviceIdentity(d.account) : null
     return {
@@ -169,11 +399,14 @@ function identityFromDevice(input: WhatsappRustSnapshot): IrIdentity {
         ...(d.lid ? { meLid: normalizeWaJid(d.lid) } : {}),
         ...(d.pushName ? { meDisplayName: d.pushName } : {}),
         platform: 'rust',
-        ...(d.edgeRoutingInfo ? { routingInfo: d.edgeRoutingInfo } : {})
+        ...(d.edgeRoutingInfo ? { routingInfo: d.edgeRoutingInfo } : {}),
+        ...(d.nextPreKeyId ? { nextPreKeyId: d.nextPreKeyId } : {}),
+        ...(d.nctSalt?.length ? { nctSalt: d.nctSalt } : {}),
+        ...(d.loginCounter !== undefined ? { loginCounter: d.loginCounter } : {})
     }
 }
 
-function signedPreKey(input: WhatsappRustSnapshot): IrSignedPreKey {
+function signedPreKey(input: WhatsappRustInput): IrSignedPreKey {
     const d = input.device
     return {
         keyId: d.signedPreKeyId,
@@ -183,17 +416,21 @@ function signedPreKey(input: WhatsappRustSnapshot): IrSignedPreKey {
     }
 }
 
-export const whatsappRustAdapter: StoreAdapter<WhatsappRustSnapshot, WhatsappRustSnapshot> = {
+export const whatsappRustAdapter: StoreAdapter<
+    WhatsappRustInput,
+    WhatsappRustSnapshot,
+    WhatsappRustWriteOptions
+> = {
     id: 'whatsapp-rust',
     capabilities,
-    toCanonical(input: WhatsappRustSnapshot): WaSnapshot {
+    toCanonical(input: WhatsappRustInput): WaSnapshot {
         const snap = emptySnapshot('whatsapp-rust', identityFromDevice(input), signedPreKey(input))
 
         if (input.preKeys) {
             for (const k of input.preKeys) {
                 const pre: IrPreKey = {
                     keyId: k.keyId,
-                    keyPair: k.keyPair,
+                    keyPair: 'keyPair' in k ? k.keyPair : decodePreKeyRecord(k.record, k.keyId),
                     uploaded: k.uploaded
                 }
                 snap.preKeys.set(k.keyId, pre)
@@ -212,57 +449,42 @@ export const whatsappRustAdapter: StoreAdapter<WhatsappRustSnapshot, WhatsappRus
                 const addr = rustAddrToIr(s.address)
                 snap.sessions.set(irAddressKey(addr), {
                     address: addr,
-                    record: { proto: s.record }
+                    record: { proto: deriveMissingMessageKeys(s.record) }
                 })
             }
         }
 
-        if (input.senderKeys) {
-            // Rust keys records by `(group, bare-sender)` with per-device states
-            // inside; `sender_key_devices` tracks which devices share each one.
-            // Fan out one IR entry per device so device-keyed libs can re-index.
-            const devicesByGroupBareSender = new Map<string, IrAddress[]>()
-            for (const row of input.senderKeyDevices ?? []) {
-                if (!row.hasKey) continue
-                let sender: IrAddress
-                try {
-                    sender = rustAddrToIr(row.deviceJid)
-                } catch {
-                    continue
-                }
-                const bare: IrAddress = { ...sender, device: 0 }
-                const k = `${normalizeWaJid(row.groupJid)}|${irAddressKey(bare)}`
-                let list = devicesByGroupBareSender.get(k)
-                if (!list) {
-                    list = []
-                    devicesByGroupBareSender.set(k, list)
-                }
-                list.push(sender)
-            }
-
-            for (const sk of input.senderKeys) {
-                const parsed = parseRustSenderAddress(sk.address)
-                if (!parsed) continue
-                const lookupKey = `${parsed.groupId}|${irAddressKey(parsed.sender)}`
-                const devices = devicesByGroupBareSender.get(lookupKey) ?? [parsed.sender]
-                for (const dev of devices) {
-                    const groupSender: IrGroupSender = {
-                        groupId: parsed.groupId,
-                        sender: dev
-                    }
-                    snap.senderKeys.set(irGroupSenderKey(groupSender), {
-                        groupSender,
-                        record: { proto: sk.record }
-                    })
-                }
-            }
+        addSenderKeys(snap, input)
+        const ownKeyIds = ownSenderKeyIds(snap)
+        for (const row of input.senderKeyDevices ?? []) {
+            const groupId = normalizeWaJid(row.groupJid)
+            const keyId = ownKeyIds.get(groupId)
+            const { user, device, server } = splitWaJid(row.deviceJid)
+            const domain = normalizeWaServer(server)
+            if (!row.hasKey || keyId === undefined || !domain) continue
+            const groupSender = { groupId, sender: { user, device, server: domain } }
+            snap.senderKeyDistributions.set(irGroupSenderKey(groupSender), {
+                groupSender,
+                keyId,
+                timestampMs: 0
+            })
         }
 
         if (input.appStateKeys) {
             for (const k of input.appStateKeys) {
+                const wrapped = decodeSyncKeyData(k.keyData)
+                const fingerprintBytes = k.fingerprint ?? wrapped?.fingerprint
+                const timestamp = k.timestamp ?? wrapped?.timestamp
+                const fingerprint = fingerprintBytes?.length
+                    ? (decodeAppStateFingerprint(fingerprintBytes) as
+                          | IrAppStateSyncKey['fingerprint']
+                          | undefined)
+                    : undefined
                 const ir: IrAppStateSyncKey = {
                     keyId: k.keyId,
-                    keyData: k.keyData
+                    keyData: wrapped?.keyData ?? k.keyData,
+                    ...(timestamp !== undefined ? { timestamp } : {}),
+                    ...(fingerprint ? { fingerprint } : {})
                 }
                 snap.appStateSyncKeys.set(Buffer.from(k.keyId).toString('base64'), ir)
             }
@@ -283,7 +505,7 @@ export const whatsappRustAdapter: StoreAdapter<WhatsappRustSnapshot, WhatsappRus
             }
 
             for (const v of input.appStateVersions) {
-                const decoded = decodeRustHashState(v.stateData)
+                const decoded = decodeStateData(v.stateData)
                 const indexValueMap =
                     macsByCollection.get(v.name) ??
                     (decoded ? new Map(decoded.indexValueMap) : new Map())
@@ -297,49 +519,57 @@ export const whatsappRustAdapter: StoreAdapter<WhatsappRustSnapshot, WhatsappRus
             }
         }
 
-        if (input.tcTokens) {
-            for (const t of input.tcTokens) {
-                const jid = normalizeWaJid(t.jid)
-                const ir: IrPrivacyToken = {
-                    jid,
-                    token: t.token,
-                    timestampMs: t.tokenTimestamp * 1000,
-                    ...(t.senderTimestamp !== undefined
-                        ? { senderTimestampMs: t.senderTimestamp * 1000 }
-                        : {})
-                }
-                snap.privacyTokens.set(jid, ir)
-            }
+        for (const m of input.lidPnMapping ?? []) {
+            const lid = waUser(m.lid)
+            snap.lidMappings.set(lid, {
+                lid,
+                pn: waUser(m.phoneNumber),
+                updatedAtMs: m.updatedAt * 1000
+            })
         }
 
-        if (input.deviceRegistry) {
-            for (const dr of input.deviceRegistry) {
-                const userJid = normalizeWaJid(dr.userJid)
-                const at = userJid.indexOf('@')
-                const user = at >= 0 ? userJid.slice(0, at) : userJid
-                const server = at >= 0 ? userJid.slice(at + 1) : 's.whatsapp.net'
-                let deviceIds: number[] = []
-                try {
-                    const arr = JSON.parse(dr.devicesJson) as Array<{ id?: number } | number>
-                    deviceIds = arr.map((d) => (typeof d === 'number' ? d : (d?.id ?? 0)))
-                } catch {
-                    // malformed JSON — skip this row, leave deviceIds empty
-                }
-                const deviceJids = deviceIds.map((d) =>
-                    d === 0 ? `${user}@${server}` : `${user}:${d}@${server}`
-                )
-                const ir: IrDeviceList = {
-                    userJid,
-                    deviceJids,
-                    updatedAtMs: dr.timestamp * 1000
-                }
-                snap.deviceLists.set(userJid, ir)
-            }
+        for (const m of input.msgSecrets ?? []) {
+            snap.messageSecrets.set(m.msgId, {
+                messageId: m.msgId,
+                chatJid: normalizeWaJid(m.chat),
+                senderJid: normalizeWaJid(m.sender),
+                secret: m.secret,
+                ...(m.messageTs ? { timestampS: m.messageTs } : {}),
+                ...(m.expiresAt ? { expiresAtS: m.expiresAt } : {})
+            })
+        }
+
+        const userJid = bareUserResolver(snap)
+        for (const t of input.tcTokens ?? []) {
+            const jid = userJid(t.jid)
+            snap.privacyTokens.set(jid, {
+                jid,
+                // empty when only `sender_timestamp` is known
+                ...(t.token.length > 0
+                    ? { token: t.token, timestampMs: t.tokenTimestamp * 1000 }
+                    : {}),
+                ...(t.senderTimestamp !== undefined
+                    ? { senderTimestampMs: t.senderTimestamp * 1000 }
+                    : {})
+            })
+        }
+
+        for (const dr of input.deviceRegistry ?? []) {
+            const user = userJid(dr.userJid)
+            const { server } = splitWaJid(user)
+            snap.deviceLists.set(user, {
+                userJid: user,
+                deviceJids: parseDevicesJson(dr.devicesJson).map((device) =>
+                    joinWaJid(waUser(user), device, server)
+                ),
+                updatedAtMs: dr.timestamp * 1000
+            })
         }
 
         return snap
     },
-    fromCanonical(snap: WaSnapshot): WhatsappRustSnapshot {
+    fromCanonical(snap: WaSnapshot, options: WhatsappRustWriteOptions = {}): WhatsappRustSnapshot {
+        const blobFormat = options.targetVersion === '0.7' ? 'protobuf' : 'bincode'
         const id = snap.identity
         const spk = snap.signedPreKey
 
@@ -357,7 +587,12 @@ export const whatsappRustAdapter: StoreAdapter<WhatsappRustSnapshot, WhatsappRus
             ...(id.meJid ? { pn: id.meJid } : {}),
             ...(id.meLid ? { lid: id.meLid } : {}),
             ...(id.meDisplayName ? { pushName: id.meDisplayName } : {}),
-            ...(id.routingInfo ? { edgeRoutingInfo: id.routingInfo } : {})
+            ...(id.routingInfo ? { edgeRoutingInfo: id.routingInfo } : {}),
+            // rust continues counting here; starting over would reuse ids
+            nextPreKeyId: preKeyCounters(snap).nextPreKeyId,
+            serverHasPrekeys: [...snap.preKeys.values()].some((k) => k.uploaded),
+            ...(id.nctSalt ? { nctSalt: id.nctSalt } : {}),
+            ...(id.loginCounter !== undefined ? { loginCounter: id.loginCounter } : {})
         }
 
         const out: {
@@ -373,29 +608,18 @@ export const whatsappRustAdapter: StoreAdapter<WhatsappRustSnapshot, WhatsappRus
                 (k): WhatsappRustPreKeyRow => ({
                     keyId: k.keyId,
                     keyPair: k.keyPair,
-                    uploaded: k.uploaded ?? false
+                    uploaded: k.uploaded ?? false,
+                    record: encodePreKeyRecord(k.keyId, k.keyPair)
                 })
             )
         }
 
         if (snap.signalIdentities.size > 0) {
             out.identities = [...snap.signalIdentities].map(
-                ([key, identityKey]): WhatsappRustIdentityRow => {
-                    // IR key shape `<user>[@<server>][_<agent>]:<device>`.
-                    const colon = key.lastIndexOf(':')
-                    const head = colon >= 0 ? key.slice(0, colon) : key
-                    const dev = colon >= 0 ? Number(key.slice(colon + 1)) : 0
-                    const underscore = head.indexOf('_')
-                    const cleaned = underscore >= 0 ? head.slice(0, underscore) : head
-                    const at = cleaned.indexOf('@')
-                    const user = at >= 0 ? cleaned.slice(0, at) : cleaned
-                    const server =
-                        at >= 0
-                            ? (normalizeWaServer(cleaned.slice(at + 1)) ?? 's.whatsapp.net')
-                            : 's.whatsapp.net'
-                    const address = irAddrToRust({ user, device: dev, server })
-                    return { address, key: identityKey }
-                }
+                ([key, identityKey]): WhatsappRustIdentityRow => ({
+                    address: irAddrToRust(parseIdentityKey(key)),
+                    key: identityKey
+                })
             )
         }
 
@@ -408,47 +632,39 @@ export const whatsappRustAdapter: StoreAdapter<WhatsappRustSnapshot, WhatsappRus
             )
         }
 
-        if (snap.senderKeys.size > 0) {
-            // Collapse per-device IR rows into one record per bare-sender
-            // (rust's storage shape), preserving each device's state inside.
-            // Emit `sender_key_devices` so the reverse direction can split it.
-            const merged = new Map<string, { address: string; states: unknown[] }>()
-            const deviceRows: WhatsappRustSenderKeyDeviceRow[] = []
-            for (const { groupSender, record } of snap.senderKeys.values()) {
-                const address = composeRustSenderAddress(groupSender.groupId, groupSender.sender)
-                const decoded = proto.SenderKeyRecordStructure.decode(record.proto) as {
-                    senderKeyStates?: unknown[]
-                }
-                const states = decoded.senderKeyStates ?? []
-                const existing = merged.get(address)
-                if (existing) existing.states.push(...states)
-                else merged.set(address, { address, states: [...states] })
-                deviceRows.push({
-                    groupJid: groupSender.groupId,
-                    deviceJid: irAddrToRust(groupSender.sender).replace(/\.0$/, ''),
+        if (snap.senderKeys.size > 0) out.senderKeys = senderKeyRows(snap)
+
+        if (snap.senderKeyDistributions.size > 0) {
+            const own = ownSenderKeyIds(snap)
+            out.senderKeyDevices = [...snap.senderKeyDistributions.values()]
+                .filter((d) => own.get(d.groupSender.groupId) === d.keyId)
+                .map(({ groupSender: { groupId, sender } }) => ({
+                    groupJid: groupId,
+                    deviceJid: joinWaJid(
+                        sender.user,
+                        sender.device,
+                        sender.server ?? 's.whatsapp.net'
+                    ),
                     hasKey: true
-                })
-            }
-            out.senderKeys = [...merged.values()].map(
-                ({ address, states }): WhatsappRustSenderKeyRow => ({
-                    address,
-                    record: proto.SenderKeyRecordStructure.encode({
-                        senderKeyStates: states
-                    } as Parameters<typeof proto.SenderKeyRecordStructure.encode>[0]).finish()
-                })
-            )
-            out.senderKeyDevices = deviceRows
+                }))
         }
 
         if (snap.appStateSyncKeys.size > 0) {
-            out.appStateKeys = [...snap.appStateSyncKeys.values()].map((k) => ({
-                keyId: k.keyId,
-                keyData: k.keyData
-            }))
+            out.appStateKeys = [...snap.appStateSyncKeys.values()].map((k) => {
+                const key = {
+                    keyData: k.keyData,
+                    fingerprint:
+                        encodeAppStateFingerprint(
+                            k.fingerprint as Parameters<typeof encodeAppStateFingerprint>[0]
+                        ) ?? new Uint8Array(0),
+                    timestamp: k.timestamp ?? 0
+                }
+                return { keyId: k.keyId, ...key, record: encodeSyncKeyData(key, blobFormat) }
+            })
         }
 
         if (snap.appStateVersions.size > 0) {
-            // bincode `HashState` requires hash to be exactly 128 bytes;
+            // `HashState` requires hash to be exactly 128 bytes;
             // pad/truncate when the IR carries a different size (e.g. a
             // wa-web migration before the first sync). The map field is
             // emitted empty — `app_state_mutation_macs` carries the entries.
@@ -464,7 +680,7 @@ export const whatsappRustAdapter: StoreAdapter<WhatsappRustSnapshot, WhatsappRus
                               })()
                     return {
                         name: v.collection,
-                        stateData: encodeRustHashState({ version: v.version, hash })
+                        stateData: encodeStateData({ version: v.version, hash }, blobFormat)
                     }
                 }
             )
@@ -482,42 +698,48 @@ export const whatsappRustAdapter: StoreAdapter<WhatsappRustSnapshot, WhatsappRus
             if (macs.length > 0) out.appStateMutationMacs = macs
         }
 
-        if (snap.privacyTokens.size > 0) {
-            out.tcTokens = [...snap.privacyTokens.values()]
-                .filter(
-                    (t): t is typeof t & { token: Uint8Array } =>
-                        t.token !== undefined && t.token.length > 0
-                )
-                .map(
-                    (t): WhatsappRustTcTokenRow => ({
-                        jid: t.jid,
-                        token: t.token,
-                        tokenTimestamp: Math.floor((t.timestampMs ?? 0) / 1000),
-                        ...(t.senderTimestampMs !== undefined
-                            ? { senderTimestamp: Math.floor(t.senderTimestampMs / 1000) }
-                            : {})
-                    })
-                )
-        }
+        const tcTokens = tcTokenRows(snap)
+        if (tcTokens.length > 0) out.tcTokens = tcTokens
 
         if (snap.deviceLists.size > 0) {
             out.deviceRegistry = [...snap.deviceLists.values()].map(
                 (dl): WhatsappRustDeviceRegistryRow => {
-                    const ids = dl.deviceJids.map((j) => {
-                        const at = j.indexOf('@')
-                        const head = at >= 0 ? j.slice(0, at) : j
-                        const colon = head.lastIndexOf(':')
-                        if (colon < 0) return 0
-                        const n = Number(head.slice(colon + 1))
-                        return Number.isFinite(n) ? n : 0
-                    })
+                    const devices = dl.deviceJids.map((jid) => ({
+                        device_id: splitWaJid(jid).device,
+                        key_index: null
+                    }))
                     return {
                         userJid: dl.userJid,
-                        devicesJson: JSON.stringify(ids.map((id) => ({ id }))),
+                        userId: waUser(dl.userJid),
+                        devicesJson: JSON.stringify(devices),
                         timestamp: Math.floor(dl.updatedAtMs / 1000)
                     }
                 }
             )
+        }
+
+        if (snap.lidMappings.size > 0) {
+            out.lidPnMapping = [...snap.lidMappings.values()].map((m) => {
+                const seenAt = Math.floor((m.updatedAtMs ?? 0) / 1000)
+                return {
+                    lid: m.lid,
+                    phoneNumber: m.pn,
+                    createdAt: seenAt,
+                    learningSource: 'migration_sync_latest',
+                    updatedAt: seenAt
+                }
+            })
+        }
+
+        if (snap.messageSecrets.size > 0) {
+            out.msgSecrets = [...snap.messageSecrets.values()].map((m) => ({
+                chat: m.chatJid ?? m.senderJid,
+                sender: m.senderJid,
+                msgId: m.messageId,
+                secret: m.secret,
+                expiresAt: m.expiresAtS ?? 0,
+                messageTs: m.timestampS ?? 0
+            }))
         }
 
         return out
