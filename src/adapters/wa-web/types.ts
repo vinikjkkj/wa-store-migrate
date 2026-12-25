@@ -35,6 +35,7 @@ export interface WaWebPreKeyRow {
 }
 
 export interface WaWebIdentityRow {
+    /** `<user>[:<device>]@<server>`; sessions may add `_status` or `_pq` to the server. */
     readonly jid: string
     readonly device: number
     readonly identityKey: Uint8Array
@@ -72,6 +73,8 @@ export interface WaWebPrivacyTokenRow {
     readonly jid: string
     readonly token: Uint8Array
     readonly timestampMs: number
+    /** When we last sent our own token to this contact. */
+    readonly senderTimestampMs?: number
 }
 
 export interface WaWebDeviceListRow {
@@ -95,6 +98,7 @@ export interface WaWebContactRow {
     readonly verifiedName?: string
     readonly lid?: string
     readonly phoneNumber?: string
+    readonly username?: string
 }
 
 export interface WaWebSnapshot {
