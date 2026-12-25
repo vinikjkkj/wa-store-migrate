@@ -9,7 +9,7 @@ import { snapshotFromJson, snapshotToJson, type WaSnapshotJson } from '@ir/json'
 import type { LibId, WaSnapshot } from '@ir/snapshot'
 
 /** Libs with a canonical JSON persistence form. */
-export type JsonSerializableLib = 'baileys' | 'wa-web' | 'whatsmeow' | 'whatsapp-rust'
+export type JsonSerializableLib = 'baileys' | 'wa-web' | 'whatsmeow' | 'hypermeow' | 'whatsapp-rust'
 
 const BUFFER_JSON_LIBS = new Set<JsonSerializableLib>(['baileys', 'wa-web'])
 

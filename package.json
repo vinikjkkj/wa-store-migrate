@@ -1,7 +1,7 @@
 {
     "name": "wa-store-migrate",
     "version": "0.1.2",
-    "description": "Universal store migrator for WhatsApp libraries (zapo, baileys, whatsmeow, wa-web, whatsapp-rust)",
+    "description": "Universal store migrator for WhatsApp libraries (zapo, baileys, whatsmeow, hypermeow, wa-web, whatsapp-rust)",
     "license": "MIT",
     "author": {
         "name": "vinikjkkj",
@@ -25,6 +25,7 @@
         "baileys",
         "zapo",
         "whatsmeow",
+        "hypermeow",
         "whatsapp-web",
         "whatsapp-rust",
         "signal-protocol",
@@ -61,6 +62,12 @@
             "require": "./dist/cjs/adapters/whatsmeow/index.js",
             "import": "./dist/esm/adapters/whatsmeow/index.js",
             "default": "./dist/cjs/adapters/whatsmeow/index.js"
+        },
+        "./hypermeow": {
+            "types": "./dist/types/adapters/hypermeow/index.d.ts",
+            "require": "./dist/cjs/adapters/hypermeow/index.js",
+            "import": "./dist/esm/adapters/hypermeow/index.js",
+            "default": "./dist/cjs/adapters/hypermeow/index.js"
         },
         "./wa-web": {
             "types": "./dist/types/adapters/wa-web/index.d.ts",

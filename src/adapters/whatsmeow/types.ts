@@ -48,7 +48,7 @@ export interface WhatsmeowIdentityKeyRow {
 }
 
 export interface WhatsmeowSessionRow {
-    /** As for identities. HyperMeow appends `_status` or `_pq` for its separate sessions. */
+    /** As for identities. */
     readonly addr: string
     readonly session: Uint8Array
 }
@@ -85,8 +85,6 @@ export interface WhatsmeowContactRow {
     readonly fullName?: string
     readonly pushName?: string
     readonly businessName?: string
-    /** HyperMeow only. */
-    readonly username?: string
 }
 
 export interface WhatsmeowPrivacyTokenRow {

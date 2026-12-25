@@ -32,25 +32,34 @@ describe('IR', () => {
             const back = snapshot.fromJSON(JSON.parse(text) as never)
             assert.equal(JSON.stringify(snapshot.toJSON(back)), text)
             assert.equal(back.lidMappings.size, ir.lidMappings.size)
+            assert.deepEqual(back.kyberPreKeys, ir.kyberPreKeys)
+            assert.deepEqual(back.identity, ir.identity)
             assertValidSnapshot(back)
         })
     }
 
-    test('JSON written before lidMappings existed is still read', () => {
+    test('JSON written before lidMappings and kyberPreKeys existed is still read', () => {
         const { state } = storeFixture<'zapo'>('zapo-0.3.0')
         const old = { ...snapshot.toJSON(snapshot.from('zapo', state)) }
         delete old.lidMappings
-        assert.equal(snapshot.fromJSON(old).lidMappings.size, 0)
+        delete old.kyberPreKeys
+        const ir = snapshot.fromJSON(old)
+        assert.equal(ir.lidMappings.size, 0)
+        assert.equal(ir.kyberPreKeys.size, 0)
     })
 
     test('sessions a library has no place for are reported', () => {
         const { state } = storeFixture<'baileys'>('baileys-7.3.1-sqlite')
-        const dropped = (to: 'zapo' | 'whatsmeow' | 'baileys', writeOptions?: never): unknown =>
+        const dropped = (
+            to: 'zapo' | 'whatsmeow' | 'hypermeow' | 'baileys',
+            writeOptions?: never
+        ): unknown =>
             migrate({ from: 'baileys', to, data: state, ...(writeOptions ? { writeOptions } : {}) })
                 .losses.filter((l) => l.domain === 'sessions' && l.severity === 'drop')
                 .map((l) => l.count)
         assert.deepEqual(dropped('zapo'), [1])
-        assert.deepEqual(dropped('whatsmeow'), [])
+        assert.deepEqual(dropped('whatsmeow'), [1])
+        assert.deepEqual(dropped('hypermeow'), [])
         assert.deepEqual(dropped('baileys'), [])
         assert.deepEqual(dropped('baileys', { targetVersion: '6' } as never), [1])
     })

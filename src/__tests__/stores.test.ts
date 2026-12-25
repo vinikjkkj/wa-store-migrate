@@ -14,6 +14,7 @@ const TARGETS: ReadonlyArray<{ lib: LibId; options?: { readonly targetVersion: s
     { lib: 'baileys' },
     { lib: 'baileys', options: { targetVersion: '6' } },
     { lib: 'whatsmeow' },
+    { lib: 'hypermeow' },
     { lib: 'whatsapp-rust' },
     { lib: 'whatsapp-rust', options: { targetVersion: '0.7' } },
     { lib: 'wa-web' },
@@ -30,7 +31,7 @@ async function unreadable(fixture: StoreFixture, ir: WaSnapshot): Promise<string
     const groupClients = await Promise.all(splitSenderKeyStates(ir).map((s) => ZapoClient.open(s)))
     const failed = new Set<string>()
     for (const m of fixture.pending) {
-        // zapo has no status sessions; `sessionScopes` has a test of its own
+        // the client only opens ordinary sessions; the others are tested per library
         if (m.scope) continue
         const from = fixture.ids[m.from]
         const attempts = m.group

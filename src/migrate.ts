@@ -64,6 +64,8 @@ function filterSnapshot(snapshot: WaSnapshot, keep: ReadonlySet<IrDomain>): WaSn
         snapshot.signedPreKey
     )
     if (keep.has('preKeys')) for (const [k, v] of snapshot.preKeys) out.preKeys.set(k, v)
+    if (keep.has('kyberPreKeys'))
+        for (const [k, v] of snapshot.kyberPreKeys) out.kyberPreKeys.set(k, v)
     if (keep.has('signalIdentities'))
         for (const [k, v] of snapshot.signalIdentities) out.signalIdentities.set(k, v)
     if (keep.has('sessions')) for (const [k, v] of snapshot.sessions) out.sessions.set(k, v)

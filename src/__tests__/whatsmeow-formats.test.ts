@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
 import { whatsmeowAdapter } from '@adapters/whatsmeow'
-import { snapshot } from '@api'
 
 import { fb } from './fixtures.js'
 import { storeFixture } from './store-fixtures.js'
@@ -50,26 +49,5 @@ describe('whatsmeow formats', () => {
         // derived again from the seed, and equal to what whatsmeow stored
         assert.ok(theirs.SenderKeyStates.some((x) => x.Keys?.length))
         assert.deepEqual(keys(ours), keys(theirs))
-    })
-
-    test('HyperMeow: status and post-quantum sessions have addresses of their own', () => {
-        const base = state.sessions!.find((s) => s.addr === '900000000000102_1:0')!
-        const input = {
-            ...state,
-            sessions: ['', '_status', '_pq'].map((x) => ({ ...base, addr: `${base.addr}${x}` }))
-        }
-        const ir = whatsmeowAdapter.toCanonical(input)
-        assert.deepEqual(
-            [...ir.sessions.keys()],
-            ['900000000000102@lid:0', '900000000000102@lid:0#status', '900000000000102@lid:0#pq']
-        )
-        assert.deepEqual(
-            whatsmeowAdapter.fromCanonical(ir).sessions?.map((s) => s.addr),
-            input.sessions.map((s) => s.addr)
-        )
-        assert.deepEqual(Object.keys(snapshot.to('baileys', ir).keys.session ?? {}), [
-            '900000000000102_1.0',
-            '900000000000102_1.0_status'
-        ])
     })
 })

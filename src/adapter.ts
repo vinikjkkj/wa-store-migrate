@@ -4,6 +4,7 @@ export type IrDomain =
     | 'identity'
     | 'signedPreKey'
     | 'preKeys'
+    | 'kyberPreKeys'
     | 'signalIdentities'
     | 'sessions'
     | 'senderKeys'
@@ -43,6 +44,7 @@ export const ALL_DOMAINS: readonly IrDomain[] = [
     'identity',
     'signedPreKey',
     'preKeys',
+    'kyberPreKeys',
     'signalIdentities',
     'sessions',
     'senderKeys',

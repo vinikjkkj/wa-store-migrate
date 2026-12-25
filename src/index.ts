@@ -9,6 +9,7 @@ export type {
     IrGroupSender,
     IrIdentity,
     IrKeyPair,
+    IrKyberPreKey,
     IrLidMapping,
     IrLTHashState,
     IrMessageSecret,
@@ -54,6 +55,7 @@ export type {
     IrAppStateSyncKeyJson,
     IrIdentityJson,
     IrKeyPairJson,
+    IrKyberPreKeyJson,
     IrLTHashStateJson,
     IrMessageSecretJson,
     IrPreKeyJson,
@@ -94,6 +96,7 @@ export {
 } from '@adapters/baileys'
 export { zapoAdapter, type ZapoStoreSnapshot } from '@adapters/zapo'
 export { whatsmeowAdapter, type WhatsmeowSnapshot } from '@adapters/whatsmeow'
+export { hypermeowAdapter, type HypermeowSnapshot } from '@adapters/hypermeow'
 export { waWebAdapter, type WaWebSnapshot } from '@adapters/wa-web'
 export {
     whatsappRustAdapter,

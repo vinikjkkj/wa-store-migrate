@@ -7,6 +7,7 @@ export type {
     IrDeviceList,
     IrIdentity,
     IrKeyPair,
+    IrKyberPreKey,
     IrLidMapping,
     IrLTHashState,
     IrMessageSecret,

@@ -1,6 +1,8 @@
 import type { StoreAdapter } from '@adapter'
 import { baileysAdapter } from '@adapters/baileys'
 import type { BaileysAuthSnapshot, BaileysWriteOptions } from '@adapters/baileys/types'
+import { hypermeowAdapter } from '@adapters/hypermeow'
+import type { HypermeowSnapshot } from '@adapters/hypermeow/types'
 import { waWebAdapter } from '@adapters/wa-web'
 import type { WaWebSnapshot } from '@adapters/wa-web/types'
 import { whatsappRustAdapter } from '@adapters/whatsapp-rust'
@@ -20,6 +22,7 @@ export const ADAPTERS = {
     zapo: zapoAdapter,
     'wa-web': waWebAdapter,
     whatsmeow: whatsmeowAdapter,
+    hypermeow: hypermeowAdapter,
     'whatsapp-rust': whatsappRustAdapter
 } as const satisfies Record<LibId, StoreAdapter<unknown, unknown>>
 
@@ -28,6 +31,7 @@ export interface LibShapeMap {
     zapo: ZapoStoreSnapshot
     'wa-web': WaWebSnapshot
     whatsmeow: WhatsmeowSnapshot
+    hypermeow: HypermeowSnapshot
     'whatsapp-rust': WhatsappRustSnapshot
 }
 
@@ -37,6 +41,7 @@ export interface LibWriteOptionsMap {
     zapo: Record<string, never>
     'wa-web': Record<string, never>
     whatsmeow: Record<string, never>
+    hypermeow: Record<string, never>
     'whatsapp-rust': WhatsappRustWriteOptions
 }
 
