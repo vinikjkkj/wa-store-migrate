@@ -17,6 +17,8 @@
             "@adapters/zapo/*": ["./src/adapters/zapo/*"],
             "@adapters/whatsmeow": ["./src/adapters/whatsmeow/index.ts"],
             "@adapters/whatsmeow/*": ["./src/adapters/whatsmeow/*"],
+            "@adapters/hypermeow": ["./src/adapters/hypermeow/index.ts"],
+            "@adapters/hypermeow/*": ["./src/adapters/hypermeow/*"],
             "@adapters/wa-web": ["./src/adapters/wa-web/index.ts"],
             "@adapters/wa-web/*": ["./src/adapters/wa-web/*"],
             "@adapters/whatsapp-rust": ["./src/adapters/whatsapp-rust/index.ts"],

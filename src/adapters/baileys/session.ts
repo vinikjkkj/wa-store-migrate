@@ -1,5 +1,5 @@
 import { proto } from 'zapo-js/proto'
-import { decodeSignalSessionRecord, encodeSignalSessionRecord } from 'zapo-js/signal'
+import { decodeSignalSessionRecord } from 'zapo-js/signal'
 
 import {
     asBytes,
@@ -9,12 +9,21 @@ import {
     stripPrefix33,
     toBase64
 } from '@codec/bytes'
+import {
+    addMessageKeySeeds,
+    closedChainKey,
+    deriveSessionMessageKey,
+    messageKeySeeds,
+    type SessionMessageKey
+} from '@codec/signal'
 
 import type {
     BaileysCurrentRatchet,
     BaileysIndexInfo,
+    BaileysMessageKeys,
     BaileysSerializedSessionEntry,
-    BaileysSerializedSessionRecord
+    BaileysSerializedSessionRecord,
+    MaybeSessionBytes
 } from './session-types.js'
 
 const CHAIN_TYPE_SENDING = 1
@@ -38,6 +47,7 @@ function pickCurrentEntry(
     let fallbackEntry: BaileysSerializedSessionEntry | null = null
     let fallbackUsed = -1
     for (const [k, e] of entries) {
+        if (!e) continue
         if (e.indexInfo.closed === -1 && openEntry === null) {
             openKey = k
             openEntry = e
@@ -69,32 +79,30 @@ function findSendChain(
     return null
 }
 
-function buildSnapshot(
-    entry: BaileysSerializedSessionEntry,
-    local: BaileysSessionLocal,
+function optionalKey(
+    input: MaybeSessionBytes | null | undefined,
     field: string
-): {
-    local: { regId: number; pubKey: Uint8Array }
-    remote: { regId: number; pubKey: Uint8Array }
-    rootKey: Uint8Array
-    sendChain: {
-        ratchetKey: { pubKey: Uint8Array; privKey: Uint8Array }
-        nextMsgIndex: number
-        chainKey: Uint8Array
-    }
-    recvChains: ReadonlyArray<{
-        senderRatchetKey?: Uint8Array
-        chainKey?: { index: number; key: Uint8Array }
-        messageKeys: never[]
-    }>
-    initialExchangeInfo: {
-        remoteOneTimeId: number | null
-        remoteSignedId: number
-        localOneTimePubKey: Uint8Array
-    } | null
-    prevSendChainHighestIndex: number
-    aliceBaseKey: Uint8Array | null
-} {
+): Uint8Array | undefined {
+    const bytes = asOptionalBytes(input, field)
+    return bytes && bytes.length > 0 ? bytes : undefined
+}
+
+function messageKeysToProto(
+    keys: BaileysMessageKeys | undefined,
+    field: string
+): SessionMessageKey[] {
+    return Object.entries(keys ?? {}).map(([counter, seed]) =>
+        deriveSessionMessageKey(Number(counter), asBytes(seed, `${field}.messageKeys[${counter}]`))
+    )
+}
+
+function entryToStructure(
+    entry: BaileysSerializedSessionEntry,
+    recordRegistrationId: number | undefined,
+    local: BaileysSessionLocal,
+    seeds: Map<string, Uint8Array>,
+    field: string
+): proto.ISessionStructure {
     const ratchetPubKey = ensurePrefixed33(
         asBytes(entry.currentRatchet.ephemeralKeyPair.pubKey, `${field}.currentRatchet.pubKey`),
         `${field}.currentRatchet.pubKey`
@@ -103,87 +111,112 @@ function buildSnapshot(
         entry.currentRatchet.ephemeralKeyPair.privKey,
         `${field}.currentRatchet.privKey`
     )
-    const sendInfo = findSendChain(entry, ratchetPubKey)
-    const sendChainKey = sendInfo?.key ?? null
+    const rootKey = asBytes(entry.currentRatchet.rootKey, `${field}.currentRatchet.rootKey`)
     const remotePubKey = ensurePrefixed33(
         asBytes(entry.indexInfo.remoteIdentityKey, `${field}.indexInfo.remoteIdentityKey`),
         `${field}.indexInfo.remoteIdentityKey`
     )
-    const localPubKey = ensurePrefixed33(local.identityPubKey, 'local.identityPubKey')
+    const remoteRegistrationId = entry.registrationId ?? recordRegistrationId
+    if (remoteRegistrationId === undefined) {
+        throw new Error(`baileys session: ${field}: missing registrationId`)
+    }
 
-    const sendKeyMaterial = sendInfo?.chain.chainKey
-    const sendChain =
-        sendInfo && sendKeyMaterial?.key !== undefined && sendKeyMaterial?.key !== null
-            ? {
-                  ratchetKey: { pubKey: ratchetPubKey, privKey: ratchetPrivKey },
-                  // libsignal-node `counter` (-1=fresh) → proto `nextMsgIndex`
-                  // (0=fresh). -1 left as-is wraps to u32::MAX downstream.
-                  nextMsgIndex: sendKeyMaterial.counter + 1,
-                  chainKey: asBytes(sendKeyMaterial.key, `${field}.sendChain.key`)
-              }
-            : {
-                  ratchetKey: { pubKey: ratchetPubKey, privKey: ratchetPrivKey },
-                  nextMsgIndex: 0,
-                  chainKey: new Uint8Array(32)
-              }
+    const sendInfo = findSendChain(entry, ratchetPubKey)
+    const sendChainKey = optionalKey(sendInfo?.chain.chainKey?.key, `${field}.sendChain.key`)
 
-    const recvChains: Array<{
-        senderRatchetKey?: Uint8Array
-        chainKey?: { index: number; key: Uint8Array }
-        messageKeys: never[]
-    }> = []
+    const receiverChains: NonNullable<proto.ISessionStructure['receiverChains']> = []
     for (const k of Object.keys(entry._chains)) {
-        if (k === sendChainKey) continue
+        if (k === sendInfo?.key) continue
         const chain = entry._chains[k]
         if (!chain || chain.chainType === CHAIN_TYPE_SENDING) continue
-        // libsignal-node clears `chainKey.key` after ratchet step — the slot
-        // stays for recognition but carries no usable crypto material.
-        if (chain.chainKey?.key === undefined || chain.chainKey?.key === null) continue
-        const ratchet = ensurePrefixed33(fromBase64(k), `recvChain[${k}].senderRatchetKey`)
-        recvChains.push({
+        const chainField = `${field}.recvChain[${k}]`
+        const key = optionalKey(chain.chainKey?.key, `${chainField}.chainKey.key`)
+        const messageKeys = messageKeysToProto(chain.messageKeys, chainField)
+        for (const { cipherKey, seed } of messageKeys) seeds.set(toBase64(cipherKey), seed!)
+        // libsignal-node erases `chainKey.key` after a ratchet step. Such a
+        // chain is only worth keeping for the messages that were skipped.
+        if (!key && messageKeys.length === 0) continue
+        const ratchet = ensurePrefixed33(fromBase64(k), `${chainField}.senderRatchetKey`)
+        receiverChains.push({
             senderRatchetKey: ratchet,
             chainKey: {
-                index: chain.chainKey.counter + 1,
-                key: asBytes(chain.chainKey.key, `recvChain[${k}].chainKey.key`)
+                index: (chain.chainKey?.counter ?? -1) + 1,
+                key: key ?? closedChainKey(rootKey, ratchet)
             },
-            messageKeys: []
+            messageKeys: messageKeys.map(({ index, cipherKey, macKey, iv }) => ({
+                index,
+                cipherKey,
+                macKey,
+                iv
+            }))
         })
     }
 
-    // The proto's `aliceBaseKey` field stores the X3DH initiator's base
-    // key regardless of role — both sides know it. go.mau.fi/libsignal
-    // requires it populated on both ends.
-    const aliceBaseKey: Uint8Array = ensurePrefixed33(
-        asBytes(entry.indexInfo.baseKey, `${field}.indexInfo.baseKey`),
-        `${field}.indexInfo.baseKey`
-    )
-
-    const initialExchangeInfo = entry.pendingPreKey
-        ? {
-              remoteOneTimeId: entry.pendingPreKey.preKeyId ?? null,
-              remoteSignedId: entry.pendingPreKey.signedKeyId,
-              localOneTimePubKey: ensurePrefixed33(
-                  asBytes(entry.pendingPreKey.baseKey, `${field}.pendingPreKey.baseKey`),
-                  `${field}.pendingPreKey.baseKey`
-              )
-          }
-        : null
+    // As long as a session we started is unanswered, 6.x and 7.0 only keep the
+    // contact's signed pre-key here. Everyone else has an unused chain for it.
+    const lastRemote = entry.currentRatchet.lastRemoteEphemeralKey
+    if (entry.pendingPreKey && lastRemote && receiverChains.length === 0) {
+        const ratchet = ensurePrefixed33(
+            asBytes(lastRemote, `${field}.lastRemoteEphemeralKey`),
+            `${field}.lastRemoteEphemeralKey`
+        )
+        receiverChains.push({
+            senderRatchetKey: ratchet,
+            chainKey: { index: 0, key: closedChainKey(rootKey, ratchet) }
+        })
+    }
 
     return {
-        local: { regId: local.regId, pubKey: localPubKey },
-        remote: { regId: entry.registrationId, pubKey: remotePubKey },
-        rootKey: asBytes(entry.currentRatchet.rootKey, `${field}.currentRatchet.rootKey`),
-        sendChain,
-        recvChains,
-        initialExchangeInfo,
-        prevSendChainHighestIndex: entry.currentRatchet.previousCounter,
-        aliceBaseKey
+        sessionVersion: 3,
+        localRegistrationId: local.regId,
+        localIdentityPublic: ensurePrefixed33(local.identityPubKey, 'local.identityPubKey'),
+        remoteRegistrationId,
+        remoteIdentityPublic: remotePubKey,
+        rootKey,
+        // -1 when the previous sending chain was never used; the proto is unsigned
+        previousCounter: Math.max(entry.currentRatchet.previousCounter ?? 0, 0),
+        senderChain: {
+            senderRatchetKey: ratchetPubKey,
+            senderRatchetKeyPrivate: ratchetPrivKey,
+            chainKey: {
+                // libsignal-node `counter` (-1=fresh) → proto `index` (0=fresh).
+                // -1 left as-is wraps to u32::MAX downstream.
+                index: sendChainKey ? (sendInfo?.chain.chainKey.counter ?? -1) + 1 : 0,
+                key: sendChainKey ?? closedChainKey(rootKey, ratchetPubKey)
+            },
+            messageKeys: []
+        },
+        receiverChains,
+        ...(entry.pendingPreKey
+            ? {
+                  pendingPreKey: {
+                      ...(entry.pendingPreKey.preKeyId !== undefined &&
+                      entry.pendingPreKey.preKeyId !== null
+                          ? { preKeyId: entry.pendingPreKey.preKeyId }
+                          : {}),
+                      signedPreKeyId: entry.pendingPreKey.signedKeyId,
+                      baseKey: ensurePrefixed33(
+                          asBytes(entry.pendingPreKey.baseKey, `${field}.pendingPreKey.baseKey`),
+                          `${field}.pendingPreKey.baseKey`
+                      )
+                  }
+              }
+            : {}),
+        // The proto's `aliceBaseKey` field stores the X3DH initiator's base
+        // key regardless of role — both sides know it. go.mau.fi/libsignal
+        // requires it populated on both ends.
+        aliceBaseKey: ensurePrefixed33(
+            asBytes(entry.indexInfo.baseKey, `${field}.indexInfo.baseKey`),
+            `${field}.indexInfo.baseKey`
+        )
     }
 }
 
-// Skipped/out-of-order message keys per chain are dropped on the way out
-// — baileys stores them as raw HKDF seeds, proto expects pre-derived
-// `{cipherKey, macKey, iv}` triples.
+/** Baileys leaves a record without sessions behind after a reset. */
+export function isEmptyBaileysSession(serialized: BaileysSerializedSessionRecord): boolean {
+    return !Object.values(serialized._sessions ?? {}).some(Boolean)
+}
+
 export function baileysSessionToProto(
     serialized: BaileysSerializedSessionRecord,
     local: BaileysSessionLocal
@@ -191,27 +224,19 @@ export function baileysSessionToProto(
     const current = pickCurrentEntry(serialized._sessions)
     if (!current) throw new Error('baileys session: empty _sessions')
 
-    const main = buildSnapshot(current.entry, local, 'currentSession')
-    const prev: proto.ISessionStructure[] = []
-    for (const k of Object.keys(serialized._sessions)) {
-        if (k === current.key) continue
-        const entry = serialized._sessions[k]
-        if (!entry) continue
-        prev.push(snapshotToSessionStructure(buildSnapshot(entry, local, `prevSession[${k}]`)))
-    }
+    const regId = serialized.registrationId
+    const seeds = new Map<string, Uint8Array>()
+    const previous = Object.entries(serialized._sessions)
+        .filter(([k, entry]) => k !== current.key && Boolean(entry))
+        // proto order is newest first
+        .sort(([, a], [, b]) => (b.indexInfo.used ?? 0) - (a.indexInfo.used ?? 0))
+        .map(([k, entry]) => entryToStructure(entry, regId, local, seeds, `prevSession[${k}]`))
 
-    return encodeSignalSessionRecord({ ...main, prevSessions: prev })
-}
-
-// `encodeSignalSessionRecord` only maps the current session; `prevSessions`
-// must already be proto-shaped.
-function snapshotToSessionStructure(
-    snapshot: ReturnType<typeof buildSnapshot>
-): proto.ISessionStructure {
-    const encoded = encodeSignalSessionRecord({ ...snapshot, prevSessions: [] })
-    const decoded = proto.RecordStructure.decode(encoded).currentSession
-    if (!decoded) throw new Error('baileys session: archived entry encoded without a session')
-    return decoded
+    const record = proto.RecordStructure.encode({
+        currentSession: entryToStructure(current.entry, regId, local, seeds, 'currentSession'),
+        previousSessions: previous
+    }).finish()
+    return addMessageKeySeeds(record, seeds)
 }
 
 interface DecodedSnapshot {
@@ -226,6 +251,7 @@ interface DecodedSnapshot {
     recvChains: ReadonlyArray<{
         senderRatchetKey?: Uint8Array
         chainKey?: { index?: number; key?: Uint8Array }
+        messageKeys?: ReadonlyArray<{ index?: number; cipherKey?: Uint8Array }>
     }>
     initialExchangeInfo: {
         remoteOneTimeId: number | null
@@ -236,8 +262,8 @@ interface DecodedSnapshot {
     aliceBaseKey: Uint8Array | null
 }
 
-// Inverse of `snapshotToSessionStructure`: `decodeSignalSessionRecord` only maps
-// the current session and returns `prevSessions` as protos.
+// `decodeSignalSessionRecord` only maps the current session and returns
+// `prevSessions` as protos.
 function sessionStructureToSnapshot(
     structure: proto.ISessionStructure,
     field: string
@@ -252,16 +278,13 @@ function sessionStructureToSnapshot(
 
 function snapshotToBaileysEntry(
     snap: DecodedSnapshot,
+    seeds: ReadonlyMap<string, Uint8Array>,
     options: { isOpen: boolean; closedAtMs?: number }
 ): BaileysSerializedSessionEntry | null {
     // baileys can't represent a session without a populated sendChain.
     if (!snap?.sendChain?.ratchetKey?.pubKey || !snap.sendChain.ratchetKey.privKey) {
         return null
     }
-    const ratchetPub = stripPrefix33(
-        snap.sendChain.ratchetKey.pubKey,
-        'sendChain.ratchetKey.pubKey'
-    )
     const sendKeyB64 = toBase64(
         asOptionalBytes(snap.sendChain.ratchetKey.pubKey, 'sendChain.ratchetKey.pubKey')!
     )
@@ -269,16 +292,16 @@ function snapshotToBaileysEntry(
     const chains: Record<
         string,
         {
-            chainKey: { counter: number; key: Uint8Array }
+            chainKey: { counter: number; key: string }
             chainType: number
-            messageKeys: Record<string, never>
+            messageKeys: Record<string, string>
         }
     > = {}
-    // Inverse of `entryToSnapshot`: counter = nextMsgIndex - 1, floored at -1.
+    // Inverse of `entryToStructure`: counter = nextMsgIndex - 1, floored at -1.
     chains[sendKeyB64] = {
         chainKey: {
             counter: Math.max(snap.sendChain.nextMsgIndex - 1, -1),
-            key: snap.sendChain.chainKey
+            key: toBase64(snap.sendChain.chainKey)
         },
         chainType: CHAIN_TYPE_SENDING,
         messageKeys: {}
@@ -286,22 +309,32 @@ function snapshotToBaileysEntry(
 
     for (const r of snap.recvChains) {
         if (!r.senderRatchetKey || !r.chainKey?.key) continue
-        const ratchet = r.senderRatchetKey
-        const k = toBase64(ratchet)
-        chains[k] = {
-            chainKey: {
-                counter: Math.max((r.chainKey.index ?? 0) - 1, -1),
-                key: r.chainKey.key
-            },
+        const index = r.chainKey.index ?? 0
+        // Other libraries prepare a chain for the contact's signed pre-key when we
+        // start a session. Nobody ever sends on it, and libsignal-node would try to
+        // fill it up to the `previousCounter` of the first reply, which whatsmeow
+        // sets to 2^32-1.
+        if (snap.initialExchangeInfo && index === 0 && !r.messageKeys?.length) continue
+        const messageKeys: Record<string, string> = {}
+        for (const key of r.messageKeys ?? []) {
+            // Without the seed the key cannot be stored: libsignal-node derives from it.
+            const seed = key.cipherKey && seeds.get(toBase64(key.cipherKey))
+            if (seed) messageKeys[String(key.index ?? 0)] = toBase64(seed)
+        }
+        chains[toBase64(r.senderRatchetKey)] = {
+            chainKey: { counter: Math.max(index - 1, -1), key: toBase64(r.chainKey.key) },
             chainType: CHAIN_TYPE_RECEIVING,
-            messageKeys: {}
+            messageKeys
         }
     }
 
     const baseKey =
         snap.aliceBaseKey ??
         stripPrefix33(snap.remote.pubKey, 'remote.pubKey (used as baseKey fallback)')
-    const baseKeyType = snap.aliceBaseKey ? BASE_KEY_TYPE_OURS : BASE_KEY_TYPE_THEIRS
+    // libsignal-node refuses a pre-key message whose base key is marked as ours.
+    // The proto does not say who started the session, but only the side that did
+    // has an unanswered pre-key.
+    const baseKeyType = snap.initialExchangeInfo ? BASE_KEY_TYPE_OURS : BASE_KEY_TYPE_THEIRS
 
     // libsignal-node convention: open = `closed === -1`, prev = close ts.
     // The proto doesn't carry the close ts, so prev entries get a fresh one.
@@ -309,27 +342,28 @@ function snapshotToBaileysEntry(
     const closed = options.isOpen ? -1 : (options.closedAtMs ?? now - 1)
 
     const indexInfo: BaileysIndexInfo = {
-        baseKey,
+        baseKey: toBase64(baseKey),
         baseKeyType,
         closed,
         used: options.isOpen ? now : closed,
         created: options.isOpen ? now : closed,
-        remoteIdentityKey: snap.remote.pubKey
+        remoteIdentityKey: toBase64(snap.remote.pubKey)
     }
 
     // proto recv chains are chronological (push-to-end); the newest one is what
-    // libsignal needs for the next DH ratchet step. Fall back to our send
-    // ratchet for X3DH initiators before Bob's reply.
-    const lastRemote = snap.recvChains[snap.recvChains.length - 1]?.senderRatchetKey ?? ratchetPub
+    // libsignal needs for the next DH ratchet step. Without one, any key that has
+    // no chain will do, but 7.1+ refuses the record unless it is a valid one.
+    const lastRemote =
+        snap.recvChains[snap.recvChains.length - 1]?.senderRatchetKey ?? snap.remote.pubKey
 
     const currentRatchet: BaileysCurrentRatchet = {
         ephemeralKeyPair: {
-            pubKey: snap.sendChain.ratchetKey.pubKey,
-            privKey: snap.sendChain.ratchetKey.privKey
+            pubKey: toBase64(snap.sendChain.ratchetKey.pubKey),
+            privKey: toBase64(snap.sendChain.ratchetKey.privKey)
         },
-        lastRemoteEphemeralKey: lastRemote,
+        lastRemoteEphemeralKey: toBase64(lastRemote),
         previousCounter: snap.prevSendChainHighestIndex,
-        rootKey: snap.rootKey
+        rootKey: toBase64(snap.rootKey)
     }
 
     const entry: BaileysSerializedSessionEntry = {
@@ -345,7 +379,7 @@ function snapshotToBaileysEntry(
                           ? { preKeyId: snap.initialExchangeInfo.remoteOneTimeId }
                           : {}),
                       signedKeyId: snap.initialExchangeInfo.remoteSignedId,
-                      baseKey: snap.initialExchangeInfo.localOneTimePubKey
+                      baseKey: toBase64(snap.initialExchangeInfo.localOneTimePubKey)
                   }
               }
             : {})
@@ -353,16 +387,20 @@ function snapshotToBaileysEntry(
     return entry
 }
 
+// Bytes are base64 text, as libsignal-node writes them. 6.x would take Buffers
+// as well, 7.1+ would not.
+//
 // Empty `_sessions` is a legitimate result — the next PreKey message
 // rebuilds the session. Prev entries get fabricated close timestamps
 // (the proto doesn't carry them); libsignal-node re-prunes on access.
 export function protoToBaileysSession(bytes: Uint8Array): BaileysSerializedSessionRecord {
     const record = decodeSignalSessionRecord(bytes)
+    const seeds = messageKeySeeds(bytes)
     const _sessions: Record<string, BaileysSerializedSessionEntry> = {}
 
-    const mainEntry = snapshotToBaileysEntry(record as DecodedSnapshot, { isOpen: true })
+    const mainEntry = snapshotToBaileysEntry(record as DecodedSnapshot, seeds, { isOpen: true })
     if (!mainEntry) return { _sessions, version: 'v1' }
-    const mainKey = toBase64(mainEntry.indexInfo.baseKey as Uint8Array)
+    const mainKey = mainEntry.indexInfo.baseKey as string
     _sessions[mainKey] = mainEntry
 
     const closedBase = Date.now() - 1
@@ -372,12 +410,12 @@ export function protoToBaileysSession(bytes: Uint8Array): BaileysSerializedSessi
         // wa-store-migrate <= 0.1.1 wrote archived states from baileys that way.
         if (!prev.senderChain) continue
         const snapshot = sessionStructureToSnapshot(prev, `prevSession[${i}]`)
-        const entry = snapshotToBaileysEntry(snapshot, {
+        const entry = snapshotToBaileysEntry(snapshot, seeds, {
             isOpen: false,
             closedAtMs: closedBase - i
         })
         if (!entry) continue
-        const key = toBase64(entry.indexInfo.baseKey as Uint8Array)
+        const key = entry.indexInfo.baseKey as string
         if (!(key in _sessions)) _sessions[key] = entry
     }
 

@@ -71,9 +71,9 @@ test('migrate() without validate flag is permissive (does not throw on bad input
     assert.doesNotThrow(() => migrate({ from: zapoAdapter, to: baileysAdapter, data: broken }))
 })
 
-test('validateSnapshot reports registrationId out of 14-bit range', () => {
+test('validateSnapshot reports registrationId out of 32-bit range', () => {
     const snap = baileysAdapter.toCanonical(fakeBaileysSnapshot())
-    for (const bad of [-1, 0x4000, 1.5]) {
+    for (const bad of [-1, 2 ** 32, 1.5]) {
         const issues = validateSnapshot({
             ...snap,
             identity: { ...snap.identity, registrationId: bad }

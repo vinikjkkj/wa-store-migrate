@@ -3,6 +3,7 @@ import { describe, test } from 'node:test'
 
 import type { StoreAdapter } from '@adapter'
 import { baileysAdapter } from '@adapters/baileys'
+import { hypermeowAdapter } from '@adapters/hypermeow'
 import { waWebAdapter } from '@adapters/wa-web'
 import { whatsappRustAdapter } from '@adapters/whatsapp-rust'
 import { whatsmeowAdapter } from '@adapters/whatsmeow'
@@ -21,7 +22,7 @@ import {
 } from './fixtures.js'
 
 interface LibCase<T> {
-    readonly id: 'baileys' | 'zapo' | 'whatsmeow' | 'wa-web' | 'whatsapp-rust'
+    readonly id: 'baileys' | 'zapo' | 'whatsmeow' | 'hypermeow' | 'wa-web' | 'whatsapp-rust'
     readonly adapter: StoreAdapter<T, T>
     readonly fixture: () => T
 }
@@ -30,6 +31,7 @@ const LIBS: ReadonlyArray<LibCase<unknown>> = [
     { id: 'baileys', adapter: baileysAdapter, fixture: fakeBaileysSnapshot },
     { id: 'zapo', adapter: zapoAdapter, fixture: fakeZapoSnapshot },
     { id: 'whatsmeow', adapter: whatsmeowAdapter, fixture: fakeWhatsmeowSnapshot },
+    { id: 'hypermeow', adapter: hypermeowAdapter, fixture: fakeWhatsmeowSnapshot },
     { id: 'wa-web', adapter: waWebAdapter, fixture: fakeWaWebSnapshot },
     { id: 'whatsapp-rust', adapter: whatsappRustAdapter, fixture: fakeWhatsappRustSnapshot }
 ]
@@ -37,14 +39,15 @@ const LIBS: ReadonlyArray<LibCase<unknown>> = [
 // Domains that adapters cannot write — drops here are expected and the test
 // should not fail on them. Sourced from the adapter `capabilities.write` set.
 const KNOWN_NON_WRITABLE: Readonly<Record<string, ReadonlySet<string>>> = {
-    baileys: new Set(['contacts', 'messageSecrets']),
+    baileys: new Set(['contacts']),
     'wa-web': new Set(),
     whatsmeow: new Set(['deviceLists']),
+    hypermeow: new Set(['deviceLists']),
     zapo: new Set(),
-    'whatsapp-rust': new Set(['contacts', 'messageSecrets'])
+    'whatsapp-rust': new Set(['contacts'])
 }
 
-describe('all 12 cross-direction routes', () => {
+describe('all cross-direction routes', () => {
     for (const from of LIBS) {
         for (const to of LIBS) {
             if (from.id === to.id) continue
@@ -144,6 +147,7 @@ describe('domains filter', () => {
         assert.ok(snapshot.preKeys.size > 0, 'preKeys should pass through')
 
         // Every other domain map is empty.
+        assert.equal(snapshot.kyberPreKeys.size, 0)
         assert.equal(snapshot.signalIdentities.size, 0)
         assert.equal(snapshot.sessions.size, 0)
         assert.equal(snapshot.senderKeys.size, 0)

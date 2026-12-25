@@ -17,7 +17,9 @@ import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 
+import { createSqliteStore } from '@zapo-js/store-sqlite'
 import Database from 'better-sqlite3'
+import { createStore } from 'zapo-js'
 import { proto } from 'zapo-js/proto'
 import { decodeSenderKeyRecord, decodeSignalSessionRecord } from 'zapo-js/signal'
 
@@ -169,12 +171,65 @@ function readZapoStore(dbPath: string): ZapoStoreSnapshot {
     } as never
 }
 
+/** Everything the store can hand out itself once the keys of the rows are known. */
+async function readZapoDomains(dbPath: string): Promise<Partial<ZapoStoreSnapshot>> {
+    const db = new Database(dbPath, { readonly: true })
+    const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+    // zapo creates the tables of a domain when it is first used
+    const keys = (column: string, table: string): string[] =>
+        hasTable.get(table)
+            ? (db
+                  .prepare(`SELECT ${column} FROM ${table} WHERE session_id = ?`)
+                  .pluck()
+                  .all(SESSION_ID) as string[])
+            : []
+    const tokenJids = keys('jid', 'privacy_tokens')
+    const contactJids = keys('jid', 'mailbox_contacts')
+    const deviceListJids = keys('user_jid', 'device_list_cache')
+    const secretIds = keys('message_id', 'message_secrets_cache')
+    db.close()
+
+    const store = createStore({
+        backends: { sqlite: createSqliteStore({ path: dbPath, driver: 'auto' }) },
+        providers: {
+            auth: 'sqlite',
+            signal: 'sqlite',
+            preKey: 'sqlite',
+            session: 'sqlite',
+            identity: 'sqlite',
+            senderKey: 'sqlite',
+            appState: 'sqlite',
+            messages: 'sqlite',
+            threads: 'sqlite',
+            contacts: 'sqlite',
+            privacyToken: 'sqlite'
+        },
+        cacheProviders: { deviceList: 'sqlite', messageSecret: 'sqlite' }
+    })
+    const session = store.session(SESSION_ID)
+    const all = async <T>(ids: string[], get: (id: string) => Promise<T | null>): Promise<T[]> =>
+        (await Promise.all(ids.map(get))).filter((v): v is Awaited<T> & T => v !== null)
+
+    return {
+        appState: (await session.appState.exportData()) as never,
+        privacyTokens: await all(tokenJids, (jid) => session.privacyToken.getByJid(jid)),
+        contacts: await all(contactJids, (jid) => session.contacts.getByJid(jid)),
+        deviceLists: (await session.deviceList.getUserDevicesBatch(deviceListJids)).filter(
+            (v) => v !== null
+        ),
+        messageSecrets: await all(secretIds, async (messageId) => {
+            const entry = await session.messageSecret.get(messageId)
+            return entry && { messageId, ...entry }
+        })
+    }
+}
+
 async function main(): Promise<void> {
     const inDb = resolve(IN_DB)
     const outJson = resolve(OUT_JSON)
 
     console.log(`[1] reading zapo WaStore from ${inDb} …`)
-    const z = readZapoStore(inDb)
+    const z = { ...readZapoStore(inDb), ...(await readZapoDomains(inDb)) }
     console.log(
         `    me=${z.credentials.meJid ?? '?'} regId=${z.credentials.registrationInfo.registrationId} ` +
             `preKeys=${z.preKeys?.length ?? 0} sessions=${z.sessions?.length ?? 0} ` +

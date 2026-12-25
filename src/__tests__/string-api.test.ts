@@ -31,9 +31,10 @@ describe('migrate() accepts LibId strings', () => {
         assert.deepEqual(lossesByString, lossesByAdapter)
     })
 
-    test('ADAPTERS registry exposes all 5 libs', () => {
+    test('ADAPTERS registry exposes every lib', () => {
         assert.deepEqual(Object.keys(ADAPTERS).sort(), [
             'baileys',
+            'hypermeow',
             'wa-web',
             'whatsapp-rust',
             'whatsmeow',

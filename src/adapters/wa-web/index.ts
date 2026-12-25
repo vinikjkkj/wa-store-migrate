@@ -1,8 +1,21 @@
 import type { proto } from 'zapo-js/proto'
-import { encodeSenderKeyRecord, encodeSignalSessionRecord } from 'zapo-js/signal'
+import { encodeSignalSessionRecord } from 'zapo-js/signal'
 
 import type { AdapterCapabilities, IrDomain, StoreAdapter } from '@adapter'
-import { normalizeWaJid, normalizeWaServer } from '@codec/address'
+import {
+    joinWaJid,
+    normalizeWaJid,
+    normalizeWaServer,
+    parseIdentityKey,
+    splitWaJid,
+    waUser
+} from '@codec/address'
+import {
+    encodeSenderKeyStates,
+    type SenderKeyState,
+    type SessionMessageKey,
+    withDerivedSenderKeys
+} from '@codec/signal'
 import {
     emptySnapshot,
     type IrAddress,
@@ -10,6 +23,7 @@ import {
     irGroupSenderKey,
     type IrIdentity,
     type IrPreKey,
+    type IrSessionScope,
     type IrSignedPreKey,
     type WaSnapshot
 } from '@ir'
@@ -21,6 +35,8 @@ import type { WaWebSnapshot } from './types.js'
 // flat on recv chains, etc. zapo's `encodeSignalSessionRecord` expects the
 // proto field names instead, so we remap before encoding.
 interface WaWebSessionSnapshot {
+    /** 4 for post-quantum sessions. */
+    sessionVersion?: number
     local: { regId: number; pubKey: Uint8Array }
     remote: { regId: number; pubKey: Uint8Array }
     rootKey: Uint8Array
@@ -38,7 +54,7 @@ interface WaWebSessionSnapshot {
         ratchetPubKey: Uint8Array
         nextMsgIndex: number
         chainKey: Uint8Array
-        unusedMsgKeys?: ReadonlyArray<unknown>
+        unusedMsgKeys?: ReadonlyArray<SessionMessageKey>
     }>
     initialExchangeInfo?: unknown
     prevSendChainHighestIndex?: number
@@ -64,9 +80,10 @@ function waWebSessionToZapo(s: WaWebSessionSnapshot): unknown {
     const recvChains = (s.recvChains ?? []).map((c) => ({
         senderRatchetKey: c.ratchetPubKey,
         chainKey: { index: c.nextMsgIndex, key: c.chainKey },
-        messageKeys: []
+        messageKeys: c.unusedMsgKeys ?? []
     }))
     return {
+        ...(s.sessionVersion === 4 ? { version: 4 } : {}),
         local: s.local,
         remote: s.remote,
         rootKey: s.rootKey,
@@ -98,46 +115,36 @@ function sessionToProto(session: Uint8Array | Record<string, unknown>): Uint8Arr
 }
 
 function senderKeyToProto(
-    record: Uint8Array | { senderKeyStates: readonly unknown[] } | null,
-    groupId: string,
-    sender: { user: string; server?: string; device: number }
+    record: Uint8Array | { senderKeyStates: readonly unknown[] } | null
 ): Uint8Array | null {
     if (record === null || record === undefined) return null
     if (record instanceof Uint8Array) return record
     const states = record.senderKeyStates
     if (!states || states.length === 0) return null
-    // libsignal-node SenderKeyState shape — `senderSigningKeyPrivate` is
-    // present only for sender-keys we own.
-    const state = states[states.length - 1] as {
-        senderKeyId: number
-        senderKeyChainKey: { nextMsgIndex: number; chainKey: Uint8Array }
-        senderSigningKeyPublic: Uint8Array
-        senderSigningKeyPrivate?: Uint8Array
-        unusedMsgKeys?: ReadonlyArray<{ iteration: number; seed: Uint8Array }>
+    // `senderSigningKeyPrivate` is present only for sender keys we own. New
+    // states are appended here and prepended in the proto.
+    const out: SenderKeyState[] = []
+    for (let i = states.length - 1; i >= 0; i -= 1) {
+        const state = states[i] as {
+            senderKeyId: number
+            senderKeyChainKey?: { nextMsgIndex: number; chainKey?: Uint8Array }
+            senderSigningKeyPublic?: Uint8Array
+            senderSigningKeyPrivate?: Uint8Array
+            unusedMsgKeys?: ReadonlyArray<{ iteration: number; seed: Uint8Array }>
+        }
+        if (!state.senderKeyChainKey?.chainKey || !state.senderSigningKeyPublic) continue
+        out.push({
+            keyId: state.senderKeyId,
+            iteration: state.senderKeyChainKey.nextMsgIndex,
+            chainKey: state.senderKeyChainKey.chainKey,
+            signingPublicKey: state.senderSigningKeyPublic,
+            ...(state.senderSigningKeyPrivate
+                ? { signingPrivateKey: state.senderSigningKeyPrivate }
+                : {}),
+            messageKeys: state.unusedMsgKeys ?? []
+        })
     }
-    if (
-        !state.senderKeyChainKey ||
-        !state.senderKeyChainKey.chainKey ||
-        !state.senderSigningKeyPublic
-    ) {
-        return null
-    }
-    const zapoRecord = {
-        groupId,
-        sender,
-        keyId: state.senderKeyId,
-        iteration: state.senderKeyChainKey.nextMsgIndex,
-        chainKey: state.senderKeyChainKey.chainKey,
-        signingPublicKey: state.senderSigningKeyPublic,
-        ...(state.senderSigningKeyPrivate
-            ? { signingPrivateKey: state.senderSigningKeyPrivate }
-            : {}),
-        unusedMessageKeys: (state.unusedMsgKeys ?? []).map((k) => ({
-            iteration: k.iteration,
-            seed: k.seed
-        }))
-    }
-    return encodeSenderKeyRecord(zapoRecord)
+    return out.length > 0 ? encodeSenderKeyStates(out) : null
 }
 
 const READ: ReadonlySet<IrDomain> = new Set<IrDomain>([
@@ -152,12 +159,17 @@ const READ: ReadonlySet<IrDomain> = new Set<IrDomain>([
     'privacyTokens',
     'contacts',
     'deviceLists',
-    'messageSecrets'
+    'messageSecrets',
+    'lidMappings'
 ])
 
 const WRITE: ReadonlySet<IrDomain> = READ
 
-const capabilities: AdapterCapabilities = { read: READ, write: WRITE }
+const capabilities: AdapterCapabilities = {
+    read: READ,
+    write: WRITE,
+    sessionScopes: new Set(['status', 'pq'])
+}
 
 function identityFromDevice(input: WaWebSnapshot): IrIdentity {
     const d = input.device
@@ -206,7 +218,9 @@ function jidToAddr(jid: string, device: number): IrAddress {
     // meaningful one — extract it and put in IR's `device` field.
     const at = jid.indexOf('@')
     let head = at >= 0 ? jid.slice(0, at) : jid
-    const srv = at >= 0 ? jid.slice(at + 1) : ''
+    // status updates and post-quantum sessions: `<user>@lid_status`, `<user>@lid_pq`
+    const scoped = /^(.+)_(status|pq)$/.exec(jid.slice(at + 1))
+    const srv = at >= 0 ? (scoped?.[1] ?? jid.slice(at + 1)) : ''
     let waDevice: number | undefined
     const colon = head.indexOf(':')
     if (colon >= 0) {
@@ -214,18 +228,19 @@ function jidToAddr(jid: string, device: number): IrAddress {
         if (Number.isFinite(parsed)) waDevice = parsed
         head = head.slice(0, colon)
     }
-    const out: { user: string; device: number; server?: 'lid' | 's.whatsapp.net' } = {
+    const server = at < 0 ? 's.whatsapp.net' : normalizeWaServer(srv)
+    return {
         user: head,
-        device: waDevice ?? device
+        device: waDevice ?? device,
+        ...(server !== null ? { server } : {}),
+        ...(at >= 0 && scoped ? { scope: scoped[2] as IrSessionScope } : {})
     }
-    const normalized = at < 0 ? 's.whatsapp.net' : normalizeWaServer(srv)
-    if (normalized !== null) out.server = normalized
-    return out
 }
 
 function addrToJid(a: IrAddress): { jid: string; device: number } {
     const server = a.server ?? 's.whatsapp.net'
-    return { jid: `${a.user}@${server}`, device: a.device }
+    const scope = a.scope ? `_${a.scope}` : ''
+    return { jid: `${a.user}@${server}${scope}`, device: a.device }
 }
 
 export const waWebAdapter: StoreAdapter<WaWebSnapshot, WaWebSnapshot> = {
@@ -268,11 +283,7 @@ export const waWebAdapter: StoreAdapter<WaWebSnapshot, WaWebSnapshot> = {
             for (const sk of input.senderKeys) {
                 const sender = jidToAddr(sk.senderJid, sk.senderDevice)
                 const groupSender = { groupId: sk.groupId, sender }
-                const proto = senderKeyToProto(sk.record, sk.groupId, {
-                    user: sender.user,
-                    ...(sender.server ? { server: sender.server } : {}),
-                    device: sender.device
-                })
+                const proto = senderKeyToProto(sk.record)
                 if (!proto) continue
                 snap.senderKeys.set(irGroupSenderKey(groupSender), {
                     groupSender,
@@ -310,7 +321,10 @@ export const waWebAdapter: StoreAdapter<WaWebSnapshot, WaWebSnapshot> = {
                 snap.privacyTokens.set(jid, {
                     jid,
                     token: t.token,
-                    timestampMs: t.timestampMs
+                    timestampMs: t.timestampMs,
+                    ...(t.senderTimestampMs !== undefined
+                        ? { senderTimestampMs: t.senderTimestampMs }
+                        : {})
                 })
             }
         }
@@ -324,8 +338,16 @@ export const waWebAdapter: StoreAdapter<WaWebSnapshot, WaWebSnapshot> = {
                     ...(c.pushName ? { pushName: c.pushName } : {}),
                     ...(c.verifiedName ? { verifiedName: c.verifiedName } : {}),
                     ...(c.lid ? { lid: normalizeWaJid(c.lid) } : {}),
-                    ...(c.phoneNumber ? { phoneNumber: c.phoneNumber } : {})
+                    ...(c.phoneNumber ? { phoneNumber: c.phoneNumber } : {}),
+                    ...(c.username ? { username: c.username } : {})
                 })
+                // this is where wa-web keeps its LID pairs
+                const isLid = splitWaJid(jid).server === 'lid'
+                const lid = isLid ? jid : c.lid
+                const pn = isLid ? c.phoneNumber : jid
+                if (lid && pn && splitWaJid(pn).server !== 'lid') {
+                    snap.lidMappings.set(waUser(lid), { lid: waUser(lid), pn: waUser(pn) })
+                }
             }
         }
 
@@ -390,15 +412,10 @@ export const waWebAdapter: StoreAdapter<WaWebSnapshot, WaWebSnapshot> = {
             }))
         }
         if (snap.signalIdentities.size > 0) {
-            out.identities = [...snap.signalIdentities].map(([key, identityKey]) => {
-                const colon = key.lastIndexOf(':')
-                const head = colon >= 0 ? key.slice(0, colon) : key
-                const dev = colon >= 0 ? Number(key.slice(colon + 1)) : 0
-                const underscore = head.indexOf('_')
-                const cleaned = underscore >= 0 ? head.slice(0, underscore) : head
-                const jid = cleaned.includes('@') ? cleaned : `${cleaned}@s.whatsapp.net`
-                return { jid, device: dev, identityKey }
-            })
+            out.identities = [...snap.signalIdentities].map(([key, identityKey]) => ({
+                ...addrToJid(parseIdentityKey(key)),
+                identityKey
+            }))
         }
         if (snap.sessions.size > 0) {
             out.sessions = [...snap.sessions.values()].map(({ address, record }) => {
@@ -413,7 +430,7 @@ export const waWebAdapter: StoreAdapter<WaWebSnapshot, WaWebSnapshot> = {
                     groupId: groupSender.groupId,
                     senderJid: jid,
                     senderDevice: dev,
-                    record: record.proto
+                    record: withDerivedSenderKeys(record.proto)
                 }
             })
         }
@@ -438,17 +455,30 @@ export const waWebAdapter: StoreAdapter<WaWebSnapshot, WaWebSnapshot> = {
                 .map((t) => ({
                     jid: t.jid,
                     token: t.token,
-                    timestampMs: t.timestampMs ?? 0
+                    timestampMs: t.timestampMs ?? 0,
+                    ...(t.senderTimestampMs !== undefined
+                        ? { senderTimestampMs: t.senderTimestampMs }
+                        : {})
                 }))
         }
-        if (snap.contacts.size > 0) {
-            out.contacts = [...snap.contacts.values()].map((c) => ({
+        const contacts = new Map(snap.contacts)
+        for (const { lid, pn } of snap.lidMappings.values()) {
+            const jid = joinWaJid(lid, 0, 'lid')
+            contacts.set(jid, {
+                ...contacts.get(jid),
+                jid,
+                phoneNumber: joinWaJid(pn, 0, 's.whatsapp.net')
+            })
+        }
+        if (contacts.size > 0) {
+            out.contacts = [...contacts.values()].map((c) => ({
                 jid: c.jid,
                 ...(c.displayName ? { displayName: c.displayName } : {}),
                 ...(c.pushName ? { pushName: c.pushName } : {}),
                 ...(c.verifiedName ? { verifiedName: c.verifiedName } : {}),
                 ...(c.lid ? { lid: c.lid } : {}),
-                ...(c.phoneNumber ? { phoneNumber: c.phoneNumber } : {})
+                ...(c.phoneNumber ? { phoneNumber: c.phoneNumber } : {}),
+                ...(c.username ? { username: c.username } : {})
             }))
         }
         if (snap.deviceLists.size > 0) {

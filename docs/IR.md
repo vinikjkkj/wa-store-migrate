@@ -35,10 +35,11 @@ recognize.
 ```jsonc
 {
   "schemaVersion": 1,
-  "source": "baileys" | "zapo" | "wa-web" | "whatsmeow" | "whatsapp-rust",
+  "source": "baileys" | "zapo" | "wa-web" | "whatsmeow" | "hypermeow" | "whatsapp-rust",
   "identity":      <IrIdentity>,         // required (scalar)
   "signedPreKey":  <IrSignedPreKey>,     // required (scalar)
   "preKeys":                Array<[number, IrPreKey]>,
+  "kyberPreKeys":           Array<[number, IrKyberPreKey]>,
   "signalIdentities":       Array<[string, base64]>,
   "sessions":               Array<[string, { address: IrAddress, record: { proto: base64 } }]>,
   "senderKeys":             Array<[string, { groupSender: IrGroupSender, record: { proto: base64 } }]>,
@@ -47,6 +48,7 @@ recognize.
   "appStateVersions":       Array<[string, IrLTHashState]>,
   "privacyTokens":          Array<[string, IrPrivacyToken]>,
   "deviceLists":            Array<[string, IrDeviceList]>,
+  "lidMappings":            Array<[string, IrLidMapping]>,
   "contacts":               Array<[string, IrContact]>,
   "messageSecrets":         Array<[string, IrMessageSecret]>
 }
@@ -54,6 +56,9 @@ recognize.
 
 All array fields are present and may be empty (`[]`). Identity and
 signedPreKey are required scalars.
+
+`lidMappings` and `kyberPreKeys` were added without a version bump. JSON written
+before that does not have them, and readers treat them as empty.
 
 ## Map keys
 
@@ -64,6 +69,7 @@ producers, the rules are:
 | Domain                   | Key format                                                      |
 | ------------------------ | --------------------------------------------------------------- |
 | `preKeys`                | The `keyId` (number).                                           |
+| `kyberPreKeys`           | The `keyId` (number).                                           |
 | `signalIdentities`       | `irAddressKey(address)` — see below.                            |
 | `sessions`               | `irAddressKey(address)`                                         |
 | `senderKeys`             | `irGroupSenderKey(groupSender)`                                 |
@@ -72,13 +78,14 @@ producers, the rules are:
 | `appStateVersions`       | `collection` name (e.g. `"regular"`, `"critical_unblock_low"`). |
 | `privacyTokens`          | `jid` (the target user JID).                                    |
 | `deviceLists`            | `userJid`                                                       |
+| `lidMappings`            | `lid`                                                           |
 | `contacts`               | `jid`                                                           |
 | `messageSecrets`         | `messageId`                                                     |
 
 ### `irAddressKey`
 
 ```text
-`${address.user}${address.server ? '@' + address.server : ''}:${address.device}${address.agent !== undefined ? '_' + address.agent : ''}`
+`${address.user}${address.server ? '@' + address.server : ''}:${address.device}${address.agent !== undefined ? '_' + address.agent : ''}${address.scope ? '#' + address.scope : ''}`
 ```
 
 Examples:
@@ -86,6 +93,7 @@ Examples:
 - `{ user: "5511999999999", device: 0 }` → `"5511999999999:0"`
 - `{ user: "5511999999999", device: 1, server: "s.whatsapp.net" }` → `"5511999999999@s.whatsapp.net:1"`
 - `{ user: "abc", device: 0, agent: 1 }` → `"abc:0_1"`
+- `{ user: "abc", device: 2, server: "lid", scope: "pq" }` → `"abc@lid:2#pq"`
 
 ### `irGroupSenderKey`
 
@@ -104,9 +112,17 @@ Example: `"group@g.us//5511999999999:0"`
   "user":   string,
   "device": number,         // 0 = primary device
   "agent"?:  number,
-  "server"?: "lid" | "s.whatsapp.net"
+  "server"?: "lid" | "s.whatsapp.net" | "hosted" | "hosted.lid",
+  "scope"?:  "status" | "pq"  // sessions only
 }
 ```
+
+`scope` marks a session some libraries keep next to the ordinary one of the same
+device: `status` for status updates, `pq` for post-quantum encryption. Skip
+entries with a scope you do not know. Do not store them as the ordinary session.
+
+An address without a `server` is a phone number, unless `agent` says otherwise
+(1 is a LID, 128 and 129 are hosted).
 
 ### `IrGroupSender`
 
@@ -145,6 +161,21 @@ included). Private keys are 32 bytes.
 }
 ```
 
+### `IrKyberPreKey`
+
+A signed ML-KEM-1024 pre-key for post-quantum (PQXDH) sessions.
+
+```jsonc
+{
+  "keyId":        number,       // below 2^24 - 1
+  "seed":         base64,       // 64 bytes (d || z), both halves of the key come from it
+  "signature":    base64,       // 64 bytes, by the identity key over the public key
+  "lastResort":   boolean,      // stays valid after use, the others do not
+  "uploaded"?:    boolean,
+  "createdAtMs"?: number
+}
+```
+
 ### `IrSignedIdentity`
 
 ```jsonc
@@ -162,7 +193,7 @@ included). Private keys are 32 bytes.
 {
   "noiseKeyPair":          IrKeyPair,        // 32-byte keys (Noise XK)
   "signedIdentityKeyPair": IrKeyPair,        // pubKey is 33 bytes (0x05 prefixed)
-  "registrationId":        number,           // 14-bit unsigned int (0..16383)
+  "registrationId":        number,           // unsigned 32-bit; libsignal itself stays below 16384
   "advSecretKey":          base64,           // 32 bytes
   "signedIdentity"?:       IrSignedIdentity,
   "meJid"?:                string,
@@ -171,7 +202,18 @@ included). Private keys are 32 bytes.
   "platform"?:             string,
   "routingInfo"?:          base64,
   "accountSyncCounter"?:   number,
-  "accountCreationTs"?:    number
+  "accountCreationTs"?:    number,
+  "nextPreKeyId"?:            number,        // ids below it were already generated
+  "firstUnuploadedPreKeyId"?: number,        // lowest id the server does not have
+  "appStateKeyId"?:           base64,        // key new app-state patches are encrypted with
+  "nctSalt"?:                 base64,        // account salt for cs tokens
+  "loginCounter"?:            number,
+  "lidMigrationTs"?:          number,        // seconds
+  "businessName"?:            string,
+  "isHosted"?:                boolean,       // hosted business account
+  "companionMetaNonce"?:      string,        // from the history sync
+  "nextKyberPreKeyId"?:       number,
+  "kyberPreKeysUploaded"?:    boolean        // whether WhatsApp has `kyberPreKeys`
 }
 ```
 
@@ -193,7 +235,24 @@ to re-parse the key string.
 ]
 ```
 
+What the proto messages must look like:
+
+- **Skipped one-to-one messages** (`Chain.messageKeys`) always have `cipherKey`,
+  `macKey` and `iv`. If the source kept the 32-byte seed they come from, it is in
+  field 100 of the `MessageKey`, where whatsapp-rust writes it too. libsignal-node
+  can only use the seed. Everyone else ignores the field.
+- **Skipped group messages** (`SenderMessageKey.seed`) hold either the 32-byte
+  seed or the 50 bytes derived from it with HKDF-SHA256 and the info
+  `WhisperGroup`: 16 bytes IV, 32 bytes key, 2 unused. Tell them apart by length.
+  The seed gives you the derived form, not the other way round.
+- **`SenderKeyRecord.senderKeyStates`** starts with the newest state.
+- **`RecordStructure.previousSessions`** starts with the newest session.
+
 ### `IrSenderKeyDistribution`
+
+A device that already has **our** sender key of a group. `groupSender.sender` is
+that device, not the owner of the key. A library that finds an entry here does
+not send the key to the device again, so only write what is certain.
 
 ```jsonc
 {
@@ -247,7 +306,22 @@ to re-parse the key string.
 {
   "userJid":     string,
   "deviceJids":  string[],
-  "updatedAtMs": number
+  "updatedAtMs": number,
+  "altUserJid"?: string          // the same user as a LID or phone number
+}
+```
+
+### `IrLidMapping`
+
+Which LID belongs to which phone number. Sessions are filed under LIDs, so a
+library without the pair cannot find the session of a phone number and starts a
+new one. Both sides are bare users without server and device.
+
+```jsonc
+{
+  "lid":          string,
+  "pn":           string,
+  "updatedAtMs"?: number
 }
 ```
 
@@ -261,6 +335,7 @@ to re-parse the key string.
   "verifiedName"?:    string,
   "lid"?:             string,
   "phoneNumber"?:     string,
+  "username"?:        string,
   "lastUpdatedMs"?:   number
 }
 ```
@@ -272,7 +347,9 @@ to re-parse the key string.
   "messageId":  string,
   "senderJid":  string,
   "chatJid"?:   string,           // defaults to senderJid for 1-on-1
-  "secret":     base64
+  "secret":     base64,
+  "timestampS"?: number,          // of the message
+  "expiresAtS"?: number
 }
 ```
 
@@ -295,6 +372,7 @@ to re-parse the key string.
         "uploaded": true
     },
     "preKeys": [],
+    "kyberPreKeys": [],
     "signalIdentities": [],
     "sessions": [],
     "senderKeys": [],
@@ -303,6 +381,7 @@ to re-parse the key string.
     "appStateVersions": [],
     "privacyTokens": [],
     "deviceLists": [],
+    "lidMappings": [],
     "contacts": [],
     "messageSecrets": []
 }

@@ -12,7 +12,10 @@ export function bufferJsonReplacer(_key: string, value: unknown): unknown {
     if (value instanceof Uint8Array) {
         return { type: 'Buffer', data: Buffer.from(value).toString('base64') }
     }
-    return value
+    // JSON.stringify calls `Buffer.toJSON` before the replacer, which leaves an
+    // array of numbers. Baileys up to 7.0.2 only revives base64 strings.
+    const bytes = value !== null && typeof value === 'object' ? decodeBufferJsonLeaf(value) : null
+    return bytes ? { type: 'Buffer', data: Buffer.from(bytes).toString('base64') } : value
 }
 
 function decodeBufferJsonLeaf(value: object): Uint8Array | null {

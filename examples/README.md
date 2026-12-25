@@ -19,12 +19,12 @@ node --import tsx examples/<script>.ts
 
 ## Node migration scripts
 
-| File                                                 | Direction                                                                         |
-| ---------------------------------------------------- | --------------------------------------------------------------------------------- |
-| [`wa-web-to-baileys.ts`](wa-web-to-baileys.ts)       | wa-web JSON dump → baileys multi-file auth (`useMultiFileAuthState`-ready)        |
-| [`wa-web-to-zapo.ts`](wa-web-to-zapo.ts)             | wa-web JSON dump → zapo `WaStore` (sqlite) → live `WaClient.connect()`            |
-| [`wa-web-to-rust.ts`](wa-web-to-rust.ts)             | wa-web JSON dump → whatsapp-rust SQLite (with diesel migration tracker populated) |
-| [`baileys-to-whatsmeow.ts`](baileys-to-whatsmeow.ts) | baileys multi-file → JSON dump for the Go side                                    |
+| File                                                 | Direction                                                                  |
+| ---------------------------------------------------- | -------------------------------------------------------------------------- |
+| [`wa-web-to-baileys.ts`](wa-web-to-baileys.ts)       | wa-web JSON dump → baileys multi-file auth (`useMultiFileAuthState`-ready) |
+| [`wa-web-to-zapo.ts`](wa-web-to-zapo.ts)             | wa-web JSON dump → zapo `WaStore` (sqlite) → live `WaClient.connect()`     |
+| [`wa-web-to-rust.ts`](wa-web-to-rust.ts)             | wa-web JSON dump → JSON dump for the Rust side                             |
+| [`baileys-to-whatsmeow.ts`](baileys-to-whatsmeow.ts) | baileys multi-file → JSON dump for the Go side                             |
 
 ## Native runners
 
@@ -42,19 +42,22 @@ cd examples/whatsmeow-runner
 go run .
 ```
 
+The runner also works for HyperMeow, see [the recipe](../README.md#hypermeow).
+
 ### whatsapp-rust (Rust)
 
-[`whatsapp-rust-runner/`](whatsapp-rust-runner/) — opens the SQLite database
-produced by `wa-web-to-rust.ts`, spawns the whatsapp-rust `Bot`, and connects.
+[`whatsapp-rust-runner/`](whatsapp-rust-runner/) — imports the JSON dump
+produced by `wa-web-to-rust.ts` into a `SqliteStore`, spawns the whatsapp-rust
+`Bot`, and connects. It is written for whatsapp-rust 0.9.
 
 ```sh
 cd examples/whatsapp-rust-runner
-WA_DB_PATH=../../.auth/wa-web-rust.db cargo run --release
+WA_IR_JSON=../../.auth/wa-web-rust.json cargo run --release
 ```
 
 Run from inside the runner dir so `rustup` picks up the
 [`rust-toolchain.toml`](whatsapp-rust-runner/rust-toolchain.toml) and pulls
-the nightly the underlying `whatsapp-rust` crate requires.
+the toolchain the underlying `whatsapp-rust` crate requires.
 
 The `wa-web-to-zapo.ts` migration is its own runner (calls `WaClient.connect()`
 in Node directly), so there's no separate zapo runner.

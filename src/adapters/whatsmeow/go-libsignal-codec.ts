@@ -1,10 +1,13 @@
 import { proto } from 'zapo-js/proto'
 
+import { decodeSenderKeyStates, deriveSenderMessageKey } from '@codec/signal'
+
 /**
  * Codec for `go.mau.fi/libsignal`'s JSON form (whatsmeow persistence).
  * The wire is `json.Marshal` over Go's libsignal structs — exported
  * (capitalized) field names, since the structs carry no `json:"..."` tags.
- * Validated against `go.mau.fi/libsignal@v0.2.1`.
+ * Validated against `go.mau.fi/libsignal@v0.2.1` to `v0.2.3`, and against the
+ * HyperMeow fork, which adds the two kyber fields.
  *
  *   proto SessionStructure (LocalStorageProtocol.proto)   →   Go state/record.StateStructure
  *   ──────────────────────────────────────────────────       ──────────────────────────────────
@@ -16,6 +19,7 @@ import { proto } from 'zapo-js/proto'
  *   senderChain                                               SenderChain
  *   receiverChains                                            ReceiverChains
  *   pendingPreKey { preKeyId, signedPreKeyId, baseKey }       PendingPreKey { PreKeyID*, SignedPreKeyID, BaseKey }
+ *   pendingPreKey { kyberPreKeyId, kyberCiphertext }          PendingPreKey { KyberPreKeyID*, KyberCiphertext }
  *   localRegistrationId                                       LocalRegistrationID
  *   remoteRegistrationId                                      RemoteRegistrationID
  *   aliceBaseKey                                              SenderBaseKey   ← rename
@@ -80,6 +84,9 @@ interface GoPendingPreKey {
     PreKeyID: GoOptionalUint32 | null
     SignedPreKeyID: number
     BaseKey: string | null
+    /** Post-quantum sessions only; the upstream library has neither field. */
+    KyberPreKeyID?: GoOptionalUint32 | null
+    KyberCiphertext?: string | null
 }
 
 interface GoStateStructure {
@@ -178,7 +185,13 @@ interface ProtoSessionState {
     previousCounter?: number
     senderChain?: unknown
     receiverChains?: unknown[]
-    pendingPreKey?: { preKeyId?: number; signedPreKeyId?: number; baseKey?: Uint8Array }
+    pendingPreKey?: {
+        preKeyId?: number
+        signedPreKeyId?: number
+        baseKey?: Uint8Array
+        kyberPreKeyId?: number
+        kyberCiphertext?: Uint8Array
+    }
     remoteRegistrationId?: number
     localRegistrationId?: number
     aliceBaseKey?: Uint8Array
@@ -193,11 +206,20 @@ function protoStateToGo(p: ProtoSessionState): GoStateStructure {
         PendingPreKey: p.pendingPreKey
             ? {
                   PreKeyID:
-                      p.pendingPreKey.preKeyId !== undefined
+                      typeof p.pendingPreKey.preKeyId === 'number'
                           ? { Value: p.pendingPreKey.preKeyId, IsEmpty: false }
                           : null,
                   SignedPreKeyID: p.pendingPreKey.signedPreKeyId ?? 0,
-                  BaseKey: b64(p.pendingPreKey.baseKey)
+                  BaseKey: b64(p.pendingPreKey.baseKey),
+                  ...(typeof p.pendingPreKey.kyberPreKeyId === 'number'
+                      ? {
+                            KyberPreKeyID: {
+                                Value: p.pendingPreKey.kyberPreKeyId,
+                                IsEmpty: false
+                            },
+                            KyberCiphertext: b64(p.pendingPreKey.kyberCiphertext)
+                        }
+                      : {})
               }
             : null,
         PreviousCounter: p.previousCounter ?? 0,
@@ -218,7 +240,13 @@ function goStateToProto(s: GoStateStructure): Record<string, unknown> {
                   ? { preKeyId: s.PendingPreKey.PreKeyID.Value }
                   : {}),
               signedPreKeyId: s.PendingPreKey.SignedPreKeyID,
-              baseKey: fromB64(s.PendingPreKey.BaseKey)
+              baseKey: fromB64(s.PendingPreKey.BaseKey),
+              ...(s.PendingPreKey.KyberPreKeyID && !s.PendingPreKey.KyberPreKeyID.IsEmpty
+                  ? {
+                        kyberPreKeyId: s.PendingPreKey.KyberPreKeyID.Value,
+                        kyberCiphertext: fromB64(s.PendingPreKey.KyberCiphertext)
+                    }
+                  : {})
           }
         : undefined
 
@@ -271,38 +299,32 @@ export function whatsmeowSessionJsonToProto(jsonBytes: Uint8Array): Uint8Array {
 
 /** IR sender-key proto bytes → whatsmeow JSON bytes (UTF-8). */
 export function protoToWhatsmeowSenderKeyJson(protoBytes: Uint8Array): Uint8Array {
-    const p = SenderKeyRecordStructure.decode(protoBytes) as unknown as {
-        senderKeyStates?: Array<{
-            senderKeyId?: number
-            senderChainKey?: { iteration?: number; seed?: Uint8Array }
-            senderSigningKey?: { public?: Uint8Array; private?: Uint8Array }
-            senderMessageKeys?: Array<{ iteration?: number; seed?: Uint8Array }>
-        }>
-    }
-
     const out: GoSenderKeyStructure = {
-        SenderKeyStates: (p.senderKeyStates ?? []).map((s) => ({
-            // proto carries only `iteration` + `seed`; IV/CipherKey are
-            // re-derived from Seed via HKDF on demand by the consumer.
-            Keys: (s.senderMessageKeys ?? []).map((k) => ({
-                Iteration: k.iteration ?? 0,
-                IV: null,
-                CipherKey: null,
-                Seed: b64(k.seed)
-            })),
-            KeyID: s.senderKeyId ?? 0,
-            SenderChainKey: s.senderChainKey
-                ? {
-                      Iteration: s.senderChainKey.iteration ?? 0,
-                      ChainKey: b64(s.senderChainKey.seed)
-                  }
-                : null,
-            SigningKeyPrivate: b64(s.senderSigningKey?.private),
-            SigningKeyPublic: b64(s.senderSigningKey?.public)
+        SenderKeyStates: decodeSenderKeyStates(protoBytes).map((s) => ({
+            // The proto carries `iteration` + `seed`. Go decrypts skipped messages
+            // with the stored IV and CipherKey and never looks at Seed again.
+            Keys: s.messageKeys.map((k) => {
+                const { iv, cipherKey } = deriveSenderMessageKey(k.seed)
+                return {
+                    Iteration: k.iteration,
+                    IV: b64(iv),
+                    CipherKey: b64(cipherKey),
+                    Seed: b64(k.seed)
+                }
+            }),
+            KeyID: s.keyId,
+            SenderChainKey: { Iteration: s.iteration, ChainKey: b64(s.chainKey) },
+            SigningKeyPrivate: b64(s.signingPrivateKey),
+            SigningKeyPublic: b64(s.signingPublicKey)
         }))
     }
 
     return Buffer.from(JSON.stringify(out), 'utf-8')
+}
+
+/** Go writes 32 zero bytes for the keys of other people once it has reloaded them. */
+function privateKeyIfSet(key: Uint8Array): { private?: Uint8Array } {
+    return key.some((b) => b !== 0) ? { private: key } : {}
 }
 
 /** whatsmeow JSON bytes → IR sender-key proto bytes. */
@@ -321,7 +343,7 @@ export function whatsmeowSenderKeyJsonToProto(jsonBytes: Uint8Array): Uint8Array
                 : null,
             senderSigningKey: {
                 public: fromB64(s.SigningKeyPublic),
-                private: fromB64(s.SigningKeyPrivate)
+                ...privateKeyIfSet(fromB64(s.SigningKeyPrivate))
             },
             senderMessageKeys: (s.Keys ?? []).map((k) => ({
                 iteration: k.Iteration,

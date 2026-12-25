@@ -41,6 +41,10 @@ export interface ZapoAuthCredentials {
     readonly lastSuccessTs?: number
     readonly accountCreationTs?: number
     readonly pushName?: string
+    /** 1.x: login counter, the server's post-quantum Noise key and the ADV account type. */
+    readonly loginCounter?: number
+    readonly serverStaticPqKey?: Uint8Array
+    readonly advAccountType?: number
 }
 
 export interface ZapoSignalAddress {
@@ -85,8 +89,11 @@ export interface ZapoAppStateData {
 export interface ZapoPrivacyToken {
     readonly jid: string
     readonly tcToken?: Uint8Array
+    /** Seconds, unlike `updatedAtMs`. */
     readonly tcTokenTimestamp?: number
+    /** Seconds. */
     readonly tcTokenSenderTimestamp?: number
+    /** Only on the row with the jid `__nct_salt__`; it belongs to the account. */
     readonly nctSalt?: Uint8Array
     readonly updatedAtMs: number
 }
@@ -95,6 +102,8 @@ export interface ZapoDeviceListSnapshot {
     readonly userJid: string
     readonly deviceJids: readonly string[]
     readonly updatedAtMs: number
+    /** 1.x: the same user in the other addressing form. */
+    readonly altUserJid?: string
 }
 
 export interface ZapoContact {
@@ -103,6 +112,8 @@ export interface ZapoContact {
     readonly pushName?: string
     readonly lid?: string
     readonly phoneNumber?: string
+    /** 1.x. */
+    readonly username?: string
     readonly lastUpdatedMs: number
 }
 
@@ -125,12 +136,21 @@ export interface ZapoSenderKeyEntry {
     readonly record: unknown
 }
 
+/** A device that already received our sender key of a group. */
+export interface ZapoSenderKeyDistribution {
+    readonly groupId: string
+    readonly sender: ZapoSignalAddress
+    readonly keyId: number
+    readonly timestampMs: number
+}
+
 export interface ZapoStoreSnapshot {
     readonly credentials: ZapoAuthCredentials
     readonly preKeys?: readonly ZapoPreKeyRecord[]
     readonly identities?: readonly ZapoIdentity[]
     readonly sessions?: readonly ZapoSessionEntry[]
     readonly senderKeys?: readonly ZapoSenderKeyEntry[]
+    readonly senderKeyDistributions?: readonly ZapoSenderKeyDistribution[]
     readonly appState?: ZapoAppStateData
     readonly privacyTokens?: readonly ZapoPrivacyToken[]
     readonly deviceLists?: readonly ZapoDeviceListSnapshot[]

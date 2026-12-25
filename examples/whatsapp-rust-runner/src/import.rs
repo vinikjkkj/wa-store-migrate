@@ -13,9 +13,12 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde::Deserialize;
 
 use wacore::appstate::hash::HashState;
-use wacore::libsignal::protocol::KeyPair;
+use wacore::libsignal::protocol::{KeyPair, PrivateKey, PublicKey};
 use wacore::store::Device;
-use wacore::store::traits::{AppStateSyncKey, Backend};
+use wacore::store::traits::{
+    AppStateSyncKey, Backend, DeviceInfo, DeviceListRecord, LidPnMappingEntry, MsgSecretEntry,
+    TcTokenEntry,
+};
 use wacore_appstate::processor::AppStateMutationMAC;
 use wacore_binary::jid::Jid;
 
@@ -64,8 +67,8 @@ struct JsonDevice {
 struct JsonPreKey {
     #[serde(rename = "keyId")]
     key_id: u32,
-    #[serde(rename = "keyPair")]
-    key_pair: JsonKeyPair,
+    /// Encoded `PreKeyRecordStructure`, the form rust reads back.
+    record: String,
     uploaded: bool,
 }
 
@@ -83,6 +86,8 @@ struct JsonAppStateKey {
     key_id: String,
     #[serde(rename = "keyData")]
     key_data: String,
+    fingerprint: Option<String>,
+    timestamp: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -113,6 +118,47 @@ struct JsonSenderKeyDevice {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonTcToken {
+    /// The bare user, not a JID: rust looks tokens up by LID user.
+    jid: String,
+    token: String,
+    token_timestamp: i64,
+    sender_timestamp: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonDeviceRegistryEntry {
+    user_id: String,
+    devices_json: String,
+    timestamp: i64,
+    phash: Option<String>,
+    raw_id: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonLidPnMapping {
+    lid: String,
+    phone_number: String,
+    created_at: i64,
+    learning_source: String,
+    updated_at: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonMsgSecret {
+    chat: String,
+    sender: String,
+    msg_id: String,
+    secret: String,
+    expires_at: Option<i64>,
+    message_ts: Option<i64>,
+}
+
+#[derive(Deserialize)]
 pub struct WhatsappRustDump {
     device: JsonDevice,
     #[serde(default)]
@@ -131,6 +177,14 @@ pub struct WhatsappRustDump {
     app_state_versions: Vec<JsonAppStateVersion>,
     #[serde(default)]
     app_state_mutation_macs: Vec<JsonAppStateMutationMac>,
+    #[serde(default)]
+    tc_tokens: Vec<JsonTcToken>,
+    #[serde(default)]
+    device_registry: Vec<JsonDeviceRegistryEntry>,
+    #[serde(default)]
+    lid_pn_mapping: Vec<JsonLidPnMapping>,
+    #[serde(default)]
+    msg_secrets: Vec<JsonMsgSecret>,
 }
 
 // camelCase wrapper that maps to the TS-side keys
@@ -154,6 +208,14 @@ struct WhatsappRustDumpCamel {
     app_state_versions: Vec<JsonAppStateVersion>,
     #[serde(default)]
     app_state_mutation_macs: Vec<JsonAppStateMutationMac>,
+    #[serde(default)]
+    tc_tokens: Vec<JsonTcToken>,
+    #[serde(default)]
+    device_registry: Vec<JsonDeviceRegistryEntry>,
+    #[serde(default)]
+    lid_pn_mapping: Vec<JsonLidPnMapping>,
+    #[serde(default)]
+    msg_secrets: Vec<JsonMsgSecret>,
 }
 
 impl From<WhatsappRustDumpCamel> for WhatsappRustDump {
@@ -168,6 +230,10 @@ impl From<WhatsappRustDumpCamel> for WhatsappRustDump {
             app_state_keys: c.app_state_keys,
             app_state_versions: c.app_state_versions,
             app_state_mutation_macs: c.app_state_mutation_macs,
+            tc_tokens: c.tc_tokens,
+            device_registry: c.device_registry,
+            lid_pn_mapping: c.lid_pn_mapping,
+            msg_secrets: c.msg_secrets,
         }
     }
 }
@@ -186,8 +252,11 @@ fn key_pair(kp: &JsonKeyPair) -> Result<KeyPair> {
         pub_bytes.insert(0, 0x05);
     }
     let priv_bytes = b64(&kp.priv_key)?;
-    KeyPair::from_public_and_private(&pub_bytes, &priv_bytes)
-        .map_err(|e| anyhow!("invalid keypair: {e}"))
+    let public_key =
+        PublicKey::deserialize(&pub_bytes).map_err(|e| anyhow!("invalid public key: {e}"))?;
+    let private_key =
+        PrivateKey::deserialize(&priv_bytes).map_err(|e| anyhow!("invalid private key: {e}"))?;
+    Ok(KeyPair::new(public_key, private_key))
 }
 
 fn parse_dump(json: &str) -> Result<WhatsappRustDump> {
@@ -218,7 +287,7 @@ fn build_device(d: &JsonDevice) -> Result<Device> {
         let acc_bytes = b64(acc_b64)?;
         let acc = wacore::store::device::account_serde::from_bytes(&acc_bytes)
             .map_err(|e| anyhow!("decode account proto: {e}"))?;
-        device.account = Some(acc);
+        device.account = Some(acc.into());
     }
 
     if let Some(jid_str) = &d.pn {
@@ -249,21 +318,20 @@ fn build_device(d: &JsonDevice) -> Result<Device> {
     Ok(device)
 }
 
-/// Concatenate priv || pub the way `key_pair_serde` in whatsapp-rust does
-/// for prekey storage in the `prekeys` table (the trait `store_prekey` takes
-/// the serialized record as `&[u8]`).
-fn concat_priv_pub(kp: &JsonKeyPair) -> Result<Vec<u8>> {
-    let priv_bytes = b64(&kp.priv_key)?;
-    let pub_bytes = b64(&kp.pub_key)?;
-    let pub_raw: &[u8] = if pub_bytes.len() == 33 && pub_bytes[0] == 0x05 {
-        &pub_bytes[1..]
-    } else {
-        &pub_bytes[..]
-    };
-    let mut out = Vec::with_capacity(priv_bytes.len() + pub_raw.len());
-    out.extend_from_slice(&priv_bytes);
-    out.extend_from_slice(pub_raw);
-    Ok(out)
+/// `stateData` starts with the version and the 128-byte hash. The rest of
+/// `HashState` differs between releases and is not needed: rust keeps the
+/// index map in `app_state_mutation_macs`.
+fn hash_state(bytes: &[u8]) -> Result<HashState> {
+    let (version, used): (u64, usize) =
+        bincode::decode_from_slice(bytes, bincode::config::standard())
+            .map_err(|e| anyhow!("decode version: {e}"))?;
+    let mut state = HashState::default();
+    state.version = version;
+    state.hash = bytes
+        .get(used..used + 128)
+        .and_then(|h| h.try_into().ok())
+        .context("hash must be 128 bytes")?;
+    Ok(state)
 }
 
 pub async fn import_dump<B: Backend>(backend: &B, json: &str) -> Result<()> {
@@ -273,7 +341,7 @@ pub async fn import_dump<B: Backend>(backend: &B, json: &str) -> Result<()> {
     backend.save(&device).await.map_err(|e| anyhow!("save device: {e}"))?;
 
     for pk in &dump.pre_keys {
-        let record = concat_priv_pub(&pk.key_pair)?;
+        let record = b64(&pk.record)?;
         backend
             .store_prekey(pk.key_id, &record, pk.uploaded)
             .await
@@ -311,8 +379,7 @@ pub async fn import_dump<B: Backend>(backend: &B, json: &str) -> Result<()> {
             .map_err(|e| anyhow!("put_sender_key {}: {e}", sk.address))?;
     }
 
-    // `sender_key_devices` lets a later rust → IR round-trip split bare records
-    // back into per-device entries for device-keyed libs.
+    // Devices that already have our sender key. Rust does not send it to them again.
     if !dump.sender_key_devices.is_empty() {
         use std::collections::BTreeMap;
         let mut by_group: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
@@ -337,8 +404,8 @@ pub async fn import_dump<B: Backend>(backend: &B, json: &str) -> Result<()> {
         let key_data = b64(&k.key_data)?;
         let entry = AppStateSyncKey {
             key_data,
-            fingerprint: Vec::new(),
-            timestamp: 0,
+            fingerprint: k.fingerprint.as_deref().map(b64).transpose()?.unwrap_or_default(),
+            timestamp: k.timestamp.unwrap_or(0),
         };
         backend
             .set_sync_key(&key_id, entry)
@@ -346,16 +413,11 @@ pub async fn import_dump<B: Backend>(backend: &B, json: &str) -> Result<()> {
             .map_err(|e| anyhow!("set_sync_key: {e}"))?;
     }
 
-    // App state versions: `stateData` is a bincode-encoded HashState produced
-    // by the TS side. The `Backend.set_version` API takes a `HashState` value,
-    // not its serialized bytes — so we decode it here.
+    // `stateData` is written for the default `targetVersion` (bincode). The
+    // backend stores the value in whatever format its release uses.
     for v in &dump.app_state_versions {
-        let bytes = b64(&v.state_data)?;
-        let (state, _) = bincode::serde::decode_from_slice::<HashState, _>(
-            &bytes,
-            bincode::config::standard(),
-        )
-        .map_err(|e| anyhow!("decode HashState for {}: {e}", v.name))?;
+        let state = hash_state(&b64(&v.state_data)?)
+            .with_context(|| format!("decode HashState for {}", v.name))?;
         backend
             .set_version(&v.name, state)
             .await
@@ -382,6 +444,71 @@ pub async fn import_dump<B: Backend>(backend: &B, json: &str) -> Result<()> {
         }
     }
 
+    for t in &dump.tc_tokens {
+        let entry = TcTokenEntry {
+            token: b64(&t.token)?,
+            token_timestamp: t.token_timestamp,
+            sender_timestamp: t.sender_timestamp,
+        };
+        backend
+            .put_tc_token(&t.jid, &entry)
+            .await
+            .map_err(|e| anyhow!("put_tc_token {}: {e}", t.jid))?;
+    }
+
+    for m in &dump.lid_pn_mapping {
+        let entry = LidPnMappingEntry {
+            lid: m.lid.clone(),
+            phone_number: m.phone_number.clone(),
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+            learning_source: m.learning_source.clone(),
+        };
+        backend
+            .put_lid_mapping(&entry)
+            .await
+            .map_err(|e| anyhow!("put_lid_mapping {}: {e}", m.lid))?;
+    }
+
+    for d in &dump.device_registry {
+        let devices: Vec<DeviceInfo> = serde_json::from_str(&d.devices_json)
+            .with_context(|| format!("devicesJson of {}", d.user_id))?;
+        let record = DeviceListRecord {
+            user: d.user_id.as_str().into(),
+            devices: devices.into(),
+            timestamp: d.timestamp,
+            phash: d.phash.as_deref().map(Into::into),
+            raw_id: d.raw_id,
+        };
+        backend
+            .update_device_list(record)
+            .await
+            .map_err(|e| anyhow!("update_device_list {}: {e}", d.user_id))?;
+    }
+
+    if !dump.msg_secrets.is_empty() {
+        let entries = dump
+            .msg_secrets
+            .iter()
+            .map(|m| {
+                Ok(MsgSecretEntry {
+                    chat: m.chat.as_str().into(),
+                    sender: m.sender.as_str().into(),
+                    msg_id: m.msg_id.as_str().into(),
+                    secret: b64(&m.secret)?
+                        .try_into()
+                        .map_err(|_| anyhow!("secret of {} must be 32 bytes", m.msg_id))?,
+                    expires_at: m.expires_at.unwrap_or(0),
+                    message_ts: m.message_ts.unwrap_or(0),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        backend
+            .put_msg_secrets(entries)
+            .await
+            .map_err(|e| anyhow!("put_msg_secrets: {e}"))?;
+    }
+
     Ok(())
 }
 
@@ -390,7 +517,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::TempDir;
-    use wacore::store::traits::{DeviceStore, SignalStore};
+    use wacore::store::traits::{DeviceStore, MsgSecretStore, ProtocolStore, SignalStore};
     use whatsapp_rust::store::SqliteStore;
 
     /// Encodes the bytes a `Device::new()` would produce into the JSON shape
@@ -428,7 +555,7 @@ mod tests {
     async fn open_temp_backend() -> (TempDir, SqliteStore) {
         let dir = TempDir::new().expect("tempdir");
         let db = dir.path().join("test.db");
-        let backend = SqliteStore::new(db.to_str().unwrap())
+        let backend = SqliteStore::open(db.to_str().unwrap())
             .await
             .expect("open sqlite store");
         (dir, backend)
@@ -447,69 +574,109 @@ mod tests {
         assert_eq!(loaded.registration_id, payload_obj["registrationId"].as_u64().unwrap() as u32);
     }
 
+    /// The layout after the hash differs between releases, the start does not.
+    #[test]
+    fn reads_the_start_of_a_bincode_hash_state() {
+        let mut bytes = vec![251, 0x2c, 0x01]; // varint 300
+        bytes.extend([7u8; 128]);
+        bytes.push(0); // empty index_value_map
+        let state = hash_state(&bytes).expect("decode");
+        assert_eq!((state.version, state.hash), (300, [7u8; 128]));
+        assert!(hash_state(&bytes[..100]).is_err());
+    }
+
     #[tokio::test]
     async fn imports_sessions_and_prekeys() {
         let (_dir, backend) = open_temp_backend().await;
 
-        // A few synthetic prekeys. The records the importer concatenates
-        // are priv || pub; we generate via Device::new() to get valid
-        // 32-byte keys.
-        let dummy = Device::new();
-        let pk_pub = dummy.identity_key.public_key.serialize();
-        let pk_priv = dummy.identity_key.private_key.serialize();
+        // The importer hands records to the backend as they are.
+        let record = [0x08, 0x07, 0x12, 0x00];
 
         let payload = json!({
             "device": synth_device_json(),
             "preKeys": [
                 {
                     "keyId": 7,
-                    "keyPair": {
-                        "pubKey": B64.encode(pk_pub),
-                        "privKey": B64.encode(pk_priv),
-                    },
+                    "record": B64.encode(record),
                     "uploaded": false,
                 },
                 {
                     "keyId": 8,
-                    "keyPair": {
-                        "pubKey": B64.encode(pk_pub),
-                        "privKey": B64.encode(pk_priv),
-                    },
+                    "record": B64.encode(record),
                     "uploaded": true,
                 },
             ],
             "sessions": [
                 {
-                    "address": "5511999999999@s.whatsapp.net.0",
+                    "address": "5511999999999@c.us.0",
                     "record": B64.encode([0xaa, 0xbb, 0xcc, 0xdd]),
                 },
             ],
             "identities": [
                 {
-                    "address": "5511888888888@s.whatsapp.net.0",
+                    "address": "5511888888888@c.us.0",
                     "key": B64.encode([0u8; 32]),
+                },
+            ],
+            "tcTokens": [
+                { "jid": "900000000000101", "token": B64.encode([7u8; 8]), "tokenTimestamp": 5 },
+            ],
+            "deviceRegistry": [
+                {
+                    "userId": "900000000000101",
+                    "devicesJson": r#"[{"device_id":0,"key_index":null}]"#,
+                    "timestamp": 5,
+                },
+            ],
+            "lidPnMapping": [
+                {
+                    "lid": "900000000000101",
+                    "phoneNumber": "15550100101",
+                    "createdAt": 5,
+                    "learningSource": "other",
+                    "updatedAt": 5,
+                },
+            ],
+            "msgSecrets": [
+                {
+                    "chat": "900000000000101@lid",
+                    "sender": "900000000000101@lid",
+                    "msgId": "3EB0",
+                    "secret": B64.encode([9u8; 32]),
                 },
             ],
         });
 
         import_dump(&backend, &payload.to_string()).await.expect("import");
 
+        let token = backend.get_tc_token("900000000000101").await.expect("get_tc_token ok");
+        assert_eq!(token.expect("token present").token, vec![7u8; 8]);
+        let devices = backend.get_devices("900000000000101").await.expect("get_devices ok");
+        assert_eq!(devices.expect("devices present").devices.len(), 1);
+        let mapping = backend.get_pn_mapping("15550100101").await.expect("get_pn_mapping ok");
+        assert_eq!(mapping.expect("mapping present").lid, "900000000000101");
+        let secret = backend
+            .get_msg_secret("900000000000101@lid", "900000000000101@lid", "3EB0")
+            .await
+            .expect("get_msg_secret ok");
+        assert!(secret.is_some(), "message secret should be present");
+
         let s = backend
-            .get_session("5511999999999@s.whatsapp.net.0")
+            .get_session("5511999999999@c.us.0")
             .await
             .expect("get_session ok")
             .expect("session present");
         assert_eq!(&*s, &[0xaa, 0xbb, 0xcc, 0xdd]);
 
         let id = backend
-            .load_identity("5511888888888@s.whatsapp.net.0")
+            .load_identity("5511888888888@c.us.0")
             .await
             .expect("load_identity ok")
             .expect("identity present");
         assert_eq!(id, [0u8; 32]);
 
         let pk7 = backend.load_prekey(7).await.expect("load_prekey ok");
-        assert!(pk7.is_some(), "prekey 7 should be present");
+        assert_eq!(pk7.as_deref(), Some(&record[..]));
         let pk8 = backend.load_prekey(8).await.expect("load_prekey ok");
         assert!(pk8.is_some(), "prekey 8 should be present");
     }

@@ -1,7 +1,8 @@
 import { decodeSenderKeyRecord, decodeSignalSessionRecord } from 'zapo-js/signal'
 
-import { parseLibsignalAddress } from '@codec/address'
-import type { IrAddress, IrGroupSender, WaSnapshot } from '@ir'
+import { joinWaJid, parseIdentityKey } from '@codec/address'
+import { withDerivedSenderKeys } from '@codec/signal'
+import type { IrAddress, IrContact, IrGroupSender, WaSnapshot } from '@ir'
 
 import type {
     ZapoAppStateData,
@@ -12,28 +13,28 @@ import type {
     ZapoMessageSecret,
     ZapoPreKeyRecord,
     ZapoPrivacyToken,
+    ZapoSenderKeyDistribution,
     ZapoSenderKeyEntry,
     ZapoSessionEntry,
     ZapoSignalAddress,
     ZapoStoreSnapshot
 } from './types.js'
 
+const PQ_SERVER = 'lid_pq'
+const NCT_SALT_JID = '__nct_salt__'
+
 function fromIrAddress(a: IrAddress): ZapoSignalAddress {
     const out: { user: string; device: number; server?: string } = {
         user: a.user,
         device: a.device
     }
-    if (a.server) out.server = a.server
+    if (a.scope === 'pq') out.server = PQ_SERVER
+    else if (a.server) out.server = a.server
     return out
 }
 
 function fromIrGroupSender(g: IrGroupSender): { groupId: string; sender: ZapoSignalAddress } {
     return { groupId: g.groupId, sender: fromIrAddress(g.sender) }
-}
-
-function parseAddrKey(key: string): ZapoSignalAddress {
-    const addr = parseLibsignalAddress(key)
-    return fromIrAddress(addr)
 }
 
 function credsFromSnapshot(snap: WaSnapshot): ZapoAuthCredentials {
@@ -60,8 +61,29 @@ function credsFromSnapshot(snap: WaSnapshot): ZapoAuthCredentials {
         ...(id.platform ? { platform: id.platform } : {}),
         ...(id.routingInfo ? { routingInfo: id.routingInfo } : {}),
         ...(id.accountCreationTs !== undefined ? { accountCreationTs: id.accountCreationTs } : {}),
+        ...(id.loginCounter !== undefined ? { loginCounter: id.loginCounter } : {}),
         serverHasPreKeys: hasUploadedPreKeys
     }
+}
+
+// zapo looks LIDs up in its contacts, on a row with `jid` = LID and `phoneNumber`.
+function contactsWithLids(snap: WaSnapshot): readonly IrContact[] {
+    const contacts = new Map(snap.contacts)
+    for (const { lid, pn, updatedAtMs } of snap.lidMappings.values()) {
+        const lidJid = joinWaJid(lid, 0, 'lid')
+        const pnJid = joinWaJid(pn, 0, 's.whatsapp.net')
+        const seen = updatedAtMs !== undefined ? { lastUpdatedMs: updatedAtMs } : {}
+        const known = contacts.get(pnJid)
+        if (known) contacts.set(pnJid, { ...known, lid: lidJid })
+        contacts.set(lidJid, {
+            ...seen,
+            ...known,
+            ...contacts.get(lidJid),
+            jid: lidJid,
+            phoneNumber: pnJid
+        })
+    }
+    return [...contacts.values()]
 }
 
 export function zapoFromCanonical(snap: WaSnapshot): ZapoStoreSnapshot {
@@ -76,11 +98,13 @@ export function zapoFromCanonical(snap: WaSnapshot): ZapoStoreSnapshot {
 
     const identities: ZapoIdentity[] = []
     for (const [key, identityKey] of snap.signalIdentities) {
-        identities.push({ address: parseAddrKey(key), identityKey })
+        identities.push({ address: fromIrAddress(parseIdentityKey(key)), identityKey })
     }
 
     const sessions: ZapoSessionEntry[] = []
     for (const { address, record } of snap.sessions.values()) {
+        // no separate session for status updates
+        if (address.scope === 'status') continue
         sessions.push({
             address: fromIrAddress(address),
             record: decodeSignalSessionRecord(record.proto)
@@ -90,7 +114,7 @@ export function zapoFromCanonical(snap: WaSnapshot): ZapoStoreSnapshot {
     const senderKeys: ZapoSenderKeyEntry[] = []
     for (const { groupSender, record } of snap.senderKeys.values()) {
         const { groupId, sender } = fromIrGroupSender(groupSender)
-        const decoded = decodeSenderKeyRecord(record.proto, groupId, {
+        const decoded = decodeSenderKeyRecord(withDerivedSenderKeys(record.proto), groupId, {
             user: groupSender.sender.user,
             ...(groupSender.sender.server ? { server: groupSender.sender.server } : {}),
             device: groupSender.sender.device
@@ -125,12 +149,31 @@ export function zapoFromCanonical(snap: WaSnapshot): ZapoStoreSnapshot {
         privacyTokens.push({
             jid: t.jid,
             ...(t.token ? { tcToken: t.token } : {}),
-            ...(t.timestampMs !== undefined ? { tcTokenTimestamp: t.timestampMs } : {}),
+            ...(t.timestampMs !== undefined
+                ? { tcTokenTimestamp: Math.floor(t.timestampMs / 1000) }
+                : {}),
             ...(t.senderTimestampMs !== undefined
-                ? { tcTokenSenderTimestamp: t.senderTimestampMs }
+                ? { tcTokenSenderTimestamp: Math.floor(t.senderTimestampMs / 1000) }
                 : {}),
             ...(t.nctSalt ? { nctSalt: t.nctSalt } : {}),
             updatedAtMs: t.timestampMs ?? Date.now()
+        })
+    }
+
+    if (snap.identity.nctSalt) {
+        privacyTokens.push({
+            jid: NCT_SALT_JID,
+            nctSalt: snap.identity.nctSalt,
+            updatedAtMs: Date.now()
+        })
+    }
+
+    const senderKeyDistributions: ZapoSenderKeyDistribution[] = []
+    for (const d of snap.senderKeyDistributions.values()) {
+        senderKeyDistributions.push({
+            ...fromIrGroupSender(d.groupSender),
+            keyId: d.keyId,
+            timestampMs: d.timestampMs
         })
     }
 
@@ -139,18 +182,20 @@ export function zapoFromCanonical(snap: WaSnapshot): ZapoStoreSnapshot {
         deviceLists.push({
             userJid: dl.userJid,
             deviceJids: dl.deviceJids,
-            updatedAtMs: dl.updatedAtMs
+            updatedAtMs: dl.updatedAtMs,
+            ...(dl.altUserJid ? { altUserJid: dl.altUserJid } : {})
         })
     }
 
     const contacts: ZapoContact[] = []
-    for (const c of snap.contacts.values()) {
+    for (const c of contactsWithLids(snap)) {
         contacts.push({
             jid: c.jid,
             ...(c.displayName ? { displayName: c.displayName } : {}),
             ...(c.pushName ? { pushName: c.pushName } : {}),
             ...(c.lid ? { lid: c.lid } : {}),
             ...(c.phoneNumber ? { phoneNumber: c.phoneNumber } : {}),
+            ...(c.username ? { username: c.username } : {}),
             lastUpdatedMs: c.lastUpdatedMs ?? 0
         })
     }
@@ -166,6 +211,7 @@ export function zapoFromCanonical(snap: WaSnapshot): ZapoStoreSnapshot {
         ...(identities.length > 0 ? { identities } : {}),
         ...(sessions.length > 0 ? { sessions } : {}),
         ...(senderKeys.length > 0 ? { senderKeys } : {}),
+        ...(senderKeyDistributions.length > 0 ? { senderKeyDistributions } : {}),
         ...(appState ? { appState } : {}),
         ...(privacyTokens.length > 0 ? { privacyTokens } : {}),
         ...(deviceLists.length > 0 ? { deviceLists } : {}),

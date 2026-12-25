@@ -12,6 +12,7 @@ const PUBKEY_SIZES: ReadonlySet<number> = new Set([32, 33])
 const PRIVKEY_SIZE = 32
 const SIGNATURE_SIZE = 64
 const ADV_SECRET_SIZE = 32
+const KYBER_SEED_SIZE = 64
 
 function checkBytes(
     out: ValidationIssue[],
@@ -64,14 +65,15 @@ export function validateSnapshot(snap: WaSnapshot): readonly ValidationIssue[] {
         checkBytes(issues, 'identity.advSecretKey', id.advSecretKey, ADV_SECRET_SIZE)
     }
 
+    // libsignal clients pick 14 bits, whatsmeow and whatsapp-rust 32
     if (
         !Number.isInteger(id.registrationId) ||
         id.registrationId < 0 ||
-        id.registrationId > 0x3fff
+        id.registrationId > 0xffffffff
     ) {
         issues.push({
             path: 'identity.registrationId',
-            message: `expected 14-bit unsigned integer, got ${id.registrationId}`
+            message: `expected 32-bit unsigned integer, got ${id.registrationId}`
         })
     }
 
@@ -96,6 +98,18 @@ export function validateSnapshot(snap: WaSnapshot): readonly ValidationIssue[] {
         }
         checkBytes(issues, `${p}.keyPair.pubKey`, k.keyPair.pubKey, PUBKEY_SIZES)
         checkBytes(issues, `${p}.keyPair.privKey`, k.keyPair.privKey, PRIVKEY_SIZE)
+    }
+
+    for (const [keyId, k] of snap.kyberPreKeys) {
+        const p = `kyberPreKeys[${keyId}]`
+        if (k.keyId !== keyId) {
+            issues.push({
+                path: `${p}.keyId`,
+                message: `map key (${keyId}) does not match record keyId (${k.keyId})`
+            })
+        }
+        checkBytes(issues, `${p}.seed`, k.seed, KYBER_SEED_SIZE)
+        checkBytes(issues, `${p}.signature`, k.signature, SIGNATURE_SIZE)
     }
 
     for (const [k, identityKey] of snap.signalIdentities) {

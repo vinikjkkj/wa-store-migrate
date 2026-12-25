@@ -15,6 +15,8 @@ import {
     type IrDeviceList,
     type IrIdentity,
     type IrKeyPair,
+    type IrKyberPreKey,
+    type IrLidMapping,
     type IrLTHashState,
     type IrMessageSecret,
     type IrPreKey,
@@ -68,6 +70,26 @@ export interface IrIdentityJson {
     routingInfo?: Base64
     accountSyncCounter?: number
     accountCreationTs?: number
+    nextPreKeyId?: number
+    firstUnuploadedPreKeyId?: number
+    appStateKeyId?: Base64
+    nctSalt?: Base64
+    loginCounter?: number
+    lidMigrationTs?: number
+    businessName?: string
+    isHosted?: boolean
+    companionMetaNonce?: string
+    nextKyberPreKeyId?: number
+    kyberPreKeysUploaded?: boolean
+}
+
+export interface IrKyberPreKeyJson {
+    keyId: number
+    seed: Base64
+    signature: Base64
+    lastResort: boolean
+    uploaded?: boolean
+    createdAtMs?: number
 }
 
 export interface IrSessionRecordJson {
@@ -115,6 +137,8 @@ export interface IrMessageSecretJson {
     senderJid: string
     chatJid?: string
     secret: Base64
+    timestampS?: number
+    expiresAtS?: number
 }
 
 export interface WaSnapshotJson {
@@ -123,6 +147,8 @@ export interface WaSnapshotJson {
     identity: IrIdentityJson
     signedPreKey: IrSignedPreKeyJson
     preKeys: Array<[number, IrPreKeyJson]>
+    /** Absent in JSON written before 0.2. */
+    kyberPreKeys?: Array<[number, IrKyberPreKeyJson]>
     signalIdentities: Array<[string, Base64]>
     sessions: Array<[string, { address: IrAddress; record: IrSessionRecordJson }]>
     senderKeys: Array<[string, { groupSender: IrGroupSender; record: IrSenderKeyRecordJson }]>
@@ -131,6 +157,8 @@ export interface WaSnapshotJson {
     appStateVersions: Array<[string, IrLTHashStateJson]>
     privacyTokens: Array<[string, IrPrivacyTokenJson]>
     deviceLists: Array<[string, IrDeviceList]>
+    /** Absent in JSON written before 0.2. */
+    lidMappings?: Array<[string, IrLidMapping]>
     contacts: Array<[string, IrContact]>
     messageSecrets: Array<[string, IrMessageSecretJson]>
 }
@@ -179,7 +207,24 @@ function identityToJson(id: IrIdentity): IrIdentityJson {
         ...(id.accountSyncCounter !== undefined
             ? { accountSyncCounter: id.accountSyncCounter }
             : {}),
-        ...(id.accountCreationTs !== undefined ? { accountCreationTs: id.accountCreationTs } : {})
+        ...(id.accountCreationTs !== undefined ? { accountCreationTs: id.accountCreationTs } : {}),
+        ...(id.nextPreKeyId !== undefined ? { nextPreKeyId: id.nextPreKeyId } : {}),
+        ...(id.firstUnuploadedPreKeyId !== undefined
+            ? { firstUnuploadedPreKeyId: id.firstUnuploadedPreKeyId }
+            : {}),
+        ...(id.appStateKeyId ? { appStateKeyId: enc(id.appStateKeyId) } : {}),
+        ...(id.nctSalt ? { nctSalt: enc(id.nctSalt) } : {}),
+        ...(id.loginCounter !== undefined ? { loginCounter: id.loginCounter } : {}),
+        ...(id.lidMigrationTs !== undefined ? { lidMigrationTs: id.lidMigrationTs } : {}),
+        ...(id.businessName !== undefined ? { businessName: id.businessName } : {}),
+        ...(id.isHosted !== undefined ? { isHosted: id.isHosted } : {}),
+        ...(id.companionMetaNonce !== undefined
+            ? { companionMetaNonce: id.companionMetaNonce }
+            : {}),
+        ...(id.nextKyberPreKeyId !== undefined ? { nextKyberPreKeyId: id.nextKyberPreKeyId } : {}),
+        ...(id.kyberPreKeysUploaded !== undefined
+            ? { kyberPreKeysUploaded: id.kyberPreKeysUploaded }
+            : {})
     }
 }
 
@@ -196,7 +241,22 @@ function identityFromJson(j: IrIdentityJson): IrIdentity {
         ...(j.platform !== undefined ? { platform: j.platform } : {}),
         ...(j.routingInfo ? { routingInfo: dec(j.routingInfo) } : {}),
         ...(j.accountSyncCounter !== undefined ? { accountSyncCounter: j.accountSyncCounter } : {}),
-        ...(j.accountCreationTs !== undefined ? { accountCreationTs: j.accountCreationTs } : {})
+        ...(j.accountCreationTs !== undefined ? { accountCreationTs: j.accountCreationTs } : {}),
+        ...(j.nextPreKeyId !== undefined ? { nextPreKeyId: j.nextPreKeyId } : {}),
+        ...(j.firstUnuploadedPreKeyId !== undefined
+            ? { firstUnuploadedPreKeyId: j.firstUnuploadedPreKeyId }
+            : {}),
+        ...(j.appStateKeyId ? { appStateKeyId: dec(j.appStateKeyId) } : {}),
+        ...(j.nctSalt ? { nctSalt: dec(j.nctSalt) } : {}),
+        ...(j.loginCounter !== undefined ? { loginCounter: j.loginCounter } : {}),
+        ...(j.lidMigrationTs !== undefined ? { lidMigrationTs: j.lidMigrationTs } : {}),
+        ...(j.businessName !== undefined ? { businessName: j.businessName } : {}),
+        ...(j.isHosted !== undefined ? { isHosted: j.isHosted } : {}),
+        ...(j.companionMetaNonce !== undefined ? { companionMetaNonce: j.companionMetaNonce } : {}),
+        ...(j.nextKyberPreKeyId !== undefined ? { nextKyberPreKeyId: j.nextKyberPreKeyId } : {}),
+        ...(j.kyberPreKeysUploaded !== undefined
+            ? { kyberPreKeysUploaded: j.kyberPreKeysUploaded }
+            : {})
     }
 }
 
@@ -234,6 +294,14 @@ function preKeyFromJson(j: IrPreKeyJson): IrPreKey {
         keyPair: keyPairFromJson(j.keyPair),
         ...(j.uploaded !== undefined ? { uploaded: j.uploaded } : {})
     }
+}
+
+function kyberPreKeyToJson(k: IrKyberPreKey): IrKyberPreKeyJson {
+    return { ...k, seed: enc(k.seed), signature: enc(k.signature) }
+}
+
+function kyberPreKeyFromJson(j: IrKyberPreKeyJson): IrKyberPreKey {
+    return { ...j, seed: dec(j.seed), signature: dec(j.signature) }
 }
 
 function sessionRecordToJson(r: IrSessionRecord): IrSessionRecordJson {
@@ -317,7 +385,9 @@ function messageSecretToJson(m: IrMessageSecret): IrMessageSecretJson {
         messageId: m.messageId,
         senderJid: m.senderJid,
         ...(m.chatJid !== undefined ? { chatJid: m.chatJid } : {}),
-        secret: enc(m.secret)
+        secret: enc(m.secret),
+        ...(m.timestampS !== undefined ? { timestampS: m.timestampS } : {}),
+        ...(m.expiresAtS !== undefined ? { expiresAtS: m.expiresAtS } : {})
     }
 }
 
@@ -326,7 +396,9 @@ function messageSecretFromJson(j: IrMessageSecretJson): IrMessageSecret {
         messageId: j.messageId,
         senderJid: j.senderJid,
         ...(j.chatJid !== undefined ? { chatJid: j.chatJid } : {}),
-        secret: dec(j.secret)
+        secret: dec(j.secret),
+        ...(j.timestampS !== undefined ? { timestampS: j.timestampS } : {}),
+        ...(j.expiresAtS !== undefined ? { expiresAtS: j.expiresAtS } : {})
     }
 }
 
@@ -341,6 +413,9 @@ function senderKeyDistributionFromJson(j: IrSenderKeyDistributionJson): IrSender
 export function snapshotToJson(snap: WaSnapshot): WaSnapshotJson {
     const preKeys: WaSnapshotJson['preKeys'] = []
     for (const [k, v] of snap.preKeys) preKeys.push([k, preKeyToJson(v)])
+
+    const kyberPreKeys: Array<[number, IrKyberPreKeyJson]> = []
+    for (const [k, v] of snap.kyberPreKeys) kyberPreKeys.push([k, kyberPreKeyToJson(v)])
 
     const signalIdentities: WaSnapshotJson['signalIdentities'] = []
     for (const [k, v] of snap.signalIdentities) signalIdentities.push([k, enc(v)])
@@ -377,6 +452,9 @@ export function snapshotToJson(snap: WaSnapshot): WaSnapshotJson {
     const deviceLists: WaSnapshotJson['deviceLists'] = []
     for (const [k, v] of snap.deviceLists) deviceLists.push([k, v])
 
+    const lidMappings: Array<[string, IrLidMapping]> = []
+    for (const [k, v] of snap.lidMappings) lidMappings.push([k, v])
+
     const contacts: WaSnapshotJson['contacts'] = []
     for (const [k, v] of snap.contacts) contacts.push([k, v])
 
@@ -389,6 +467,7 @@ export function snapshotToJson(snap: WaSnapshot): WaSnapshotJson {
         identity: identityToJson(snap.identity),
         signedPreKey: signedPreKeyToJson(snap.signedPreKey),
         preKeys,
+        kyberPreKeys,
         signalIdentities,
         sessions,
         senderKeys,
@@ -397,6 +476,7 @@ export function snapshotToJson(snap: WaSnapshot): WaSnapshotJson {
         appStateVersions,
         privacyTokens,
         deviceLists,
+        lidMappings,
         contacts,
         messageSecrets
     }
@@ -414,6 +494,7 @@ export function snapshotFromJson(j: WaSnapshotJson): WaSnapshot {
         signedPreKeyFromJson(j.signedPreKey)
     )
     for (const [k, v] of j.preKeys) out.preKeys.set(k, preKeyFromJson(v))
+    for (const [k, v] of j.kyberPreKeys ?? []) out.kyberPreKeys.set(k, kyberPreKeyFromJson(v))
     for (const [k, v] of j.signalIdentities) out.signalIdentities.set(k, dec(v))
     for (const [k, v] of j.sessions) {
         out.sessions.set(k, { address: v.address, record: sessionRecordFromJson(v.record) })
@@ -433,6 +514,7 @@ export function snapshotFromJson(j: WaSnapshotJson): WaSnapshot {
     for (const [k, v] of j.appStateVersions) out.appStateVersions.set(k, lthashFromJson(v))
     for (const [k, v] of j.privacyTokens) out.privacyTokens.set(k, privacyTokenFromJson(v))
     for (const [k, v] of j.deviceLists) out.deviceLists.set(k, v)
+    for (const [k, v] of j.lidMappings ?? []) out.lidMappings.set(k, v)
     for (const [k, v] of j.contacts) out.contacts.set(k, v)
     for (const [k, v] of j.messageSecrets) out.messageSecrets.set(k, messageSecretFromJson(v))
     return out

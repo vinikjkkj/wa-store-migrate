@@ -20,7 +20,6 @@ mod import;
 
 use std::env;
 use std::fs;
-use std::sync::Arc;
 use std::time::Duration;
 
 use log::{error, info};
@@ -51,14 +50,14 @@ fn main() {
                     return;
                 }
             };
-            let backend = match SqliteStore::new(&db_path).await {
-                Ok(s) => Arc::new(s),
+            let backend = match SqliteStore::open(&db_path).await {
+                Ok(s) => s,
                 Err(e) => {
                     error!("Failed to open SQLite backend: {e}");
                     return;
                 }
             };
-            if let Err(e) = import::import_dump(backend.as_ref(), &json).await {
+            if let Err(e) = import::import_dump(&backend, &json).await {
                 error!("Import failed: {e:?}");
                 return;
             }
@@ -67,8 +66,8 @@ fn main() {
         } else {
             let db_path = env::var("WA_DB_PATH").unwrap_or_else(|_| "whatsapp.db".to_string());
             info!("Opening pre-populated SQLite backend at {db_path}");
-            match SqliteStore::new(&db_path).await {
-                Ok(s) => Arc::new(s),
+            match SqliteStore::open(&db_path).await {
+                Ok(s) => s,
                 Err(e) => {
                     error!("Failed to open SQLite backend: {e}");
                     return;
@@ -76,7 +75,7 @@ fn main() {
             }
         };
 
-        let mut bot = Bot::builder()
+        let bot = Bot::builder()
             .with_backend(backend)
             .with_transport_factory(TokioWebSocketTransportFactory::new())
             .with_http_client(UreqHttpClient::new())
@@ -85,8 +84,8 @@ fn main() {
                 match &*event {
                     Event::Connected(_) => info!("✅ Bot connected"),
                     Event::LoggedOut(_) => error!("❌ Bot logged out"),
-                    Event::PairingQrCode { code, timeout } => {
-                        info!("QR code (valid {}s): {code}", timeout.as_secs())
+                    Event::PairingQrCode(qr) => {
+                        info!("QR code (valid {}s): {}", qr.timeout.as_secs(), qr.code)
                     }
                     other => info!("[event] {other:?}"),
                 }
@@ -95,37 +94,26 @@ fn main() {
             .await
             .expect("Failed to build Bot");
 
-        let client = bot.client();
-        let handle = match bot.run().await {
-            Ok(h) => h,
-            Err(e) => {
-                error!("Bot failed to start: {e}");
-                return;
+        let exit_ms: u64 = env::var("EXIT_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let deadline = async {
+            if exit_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(exit_ms)).await;
+            } else {
+                std::future::pending::<()>().await;
             }
         };
 
-        let exit_ms: u64 = env::var("EXIT_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-
-        if exit_ms > 0 {
-            tokio::select! {
-                _ = handle => {}
-                _ = tokio::time::sleep(Duration::from_millis(exit_ms)) => {
-                    info!("auto-exit after {exit_ms}ms");
-                    client.disconnect().await;
-                }
-                _ = tokio::signal::ctrl_c() => {
-                    info!("ctrl+c → disconnecting");
-                    client.disconnect().await;
-                }
+        let client = bot.client();
+        let mut run = std::pin::pin!(bot.run());
+        tokio::select! {
+            reason = &mut run => {
+                info!("bot stopped: {reason:?}");
+                return;
             }
-        } else {
-            tokio::select! {
-                _ = handle => {}
-                _ = tokio::signal::ctrl_c() => {
-                    info!("ctrl+c → disconnecting");
-                    client.disconnect().await;
-                }
-            }
+            _ = deadline => info!("auto-exit after {exit_ms}ms"),
+            _ = tokio::signal::ctrl_c() => info!("ctrl+c → disconnecting"),
         }
+        info!("shutdown: {:?}", client.shutdown().await);
+        run.await;
     });
 }

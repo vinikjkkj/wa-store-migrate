@@ -18,8 +18,8 @@ import { join, resolve } from 'node:path'
 
 import Database from 'better-sqlite3'
 
-import type { BaileysAuthSnapshot } from '@adapters/baileys'
-import type { WhatsappRustSnapshot } from '@adapters/whatsapp-rust'
+import { type BaileysAuthSnapshot, baileysFileName, type BaileysKeyType } from '@adapters/baileys'
+import type { WhatsappRustInput } from '@adapters/whatsapp-rust'
 import { snapshot } from '@api'
 import { bufferJsonReplacer } from '@codec/buffer-json'
 
@@ -36,12 +36,18 @@ function splitKp(b: Buffer): { pubKey: Uint8Array; privKey: Uint8Array } {
     }
 }
 
-function readRustDb(dbPath: string): WhatsappRustSnapshot {
+function readRustDb(dbPath: string): WhatsappRustInput {
     const db = new Database(dbPath, { readonly: true })
     const dev = db.prepare('SELECT * FROM device WHERE id = ?').get(DEVICE_ID) as any
     if (!dev) throw new Error(`no device row for id=${DEVICE_ID} in ${dbPath}`)
 
-    const snap: WhatsappRustSnapshot = {
+    const rows = (sql: string) => db.prepare(sql).all(DEVICE_ID) as any[]
+    // `msg_secrets` exists from 0.7 on
+    const hasSecrets = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'msg_secrets'")
+        .get()
+
+    const snap: WhatsappRustInput = {
         device: {
             registrationId: dev.registration_id,
             noiseKey: splitKp(dev.noise_key),
@@ -65,7 +71,8 @@ function readRustDb(dbPath: string): WhatsappRustSnapshot {
             ...(dev.next_pre_key_id ? { nextPreKeyId: dev.next_pre_key_id } : {}),
             ...(dev.server_has_prekeys !== null
                 ? { serverHasPrekeys: !!dev.server_has_prekeys }
-                : {})
+                : {}),
+            ...(dev.nct_salt ? { nctSalt: new Uint8Array(dev.nct_salt) } : {})
         },
         preKeys: (
             db
@@ -73,7 +80,8 @@ function readRustDb(dbPath: string): WhatsappRustSnapshot {
                 .all(DEVICE_ID) as any[]
         ).map((r) => ({
             keyId: r.id,
-            keyPair: splitKp(r.key),
+            // an encoded `PreKeyRecordStructure`, unlike the device keys
+            record: new Uint8Array(r.key),
             uploaded: !!r.uploaded
         })),
         identities: (
@@ -140,7 +148,35 @@ function readRustDb(dbPath: string): WhatsappRustSnapshot {
             version: r.version,
             indexMac: new Uint8Array(r.index_mac),
             valueMac: new Uint8Array(r.value_mac)
-        }))
+        })),
+        tcTokens: rows('SELECT * FROM tc_tokens WHERE device_id = ?').map((r) => ({
+            jid: r.jid,
+            token: new Uint8Array(r.token),
+            tokenTimestamp: r.token_timestamp,
+            ...(r.sender_timestamp ? { senderTimestamp: r.sender_timestamp } : {})
+        })),
+        deviceRegistry: rows('SELECT * FROM device_registry WHERE device_id = ?').map((r) => ({
+            userJid: r.user_id,
+            devicesJson: r.devices_json,
+            timestamp: r.timestamp
+        })),
+        lidPnMapping: rows('SELECT * FROM lid_pn_mapping WHERE device_id = ?').map((r) => ({
+            lid: r.lid,
+            phoneNumber: r.phone_number,
+            createdAt: r.created_at,
+            learningSource: r.learning_source,
+            updatedAt: r.updated_at
+        })),
+        msgSecrets: hasSecrets
+            ? rows('SELECT * FROM msg_secrets WHERE device_id = ?').map((r) => ({
+                  chat: r.chat,
+                  sender: r.sender,
+                  msgId: r.msg_id,
+                  secret: new Uint8Array(r.secret),
+                  expiresAt: r.expires_at,
+                  messageTs: r.message_ts
+              }))
+            : []
     }
     db.close()
     return snap
@@ -157,9 +193,8 @@ function writeBaileysMultiFile(dir: string, out: BaileysAuthSnapshot): void {
     for (const [type, dict] of Object.entries(out.keys ?? {})) {
         for (const [id, value] of Object.entries(dict ?? {})) {
             if (!value) continue
-            const safe = id.replace(/\//g, '__').replace(/:/g, '-')
             writeFileSync(
-                join(dir, `${type}-${safe}.json`),
+                join(dir, baileysFileName(type as BaileysKeyType, id)),
                 JSON.stringify(value, bufferJsonReplacer, 2),
                 'utf-8'
             )

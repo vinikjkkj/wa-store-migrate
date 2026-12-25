@@ -77,7 +77,7 @@ export function fakeBaileysSnapshot(): BaileysAuthSnapshot {
         creds: {
             noiseKey: { public: fb(0x11, 32), private: fb(0x12, 32) },
             pairingEphemeralKeyPair: { public: fb(0x21, 32), private: fb(0x22, 32) },
-            signedIdentityKey: { public: pub33(0x10), private: fb(0x32, 32) },
+            signedIdentityKey: { public: fb(0x10, 32), private: fb(0x32, 32) },
             signedPreKey: {
                 keyPair: { public: fb(0x41, 32), private: fb(0x42, 32) },
                 signature: fb(0x51, 64),
@@ -94,10 +94,11 @@ export function fakeBaileysSnapshot(): BaileysAuthSnapshot {
             me: { id: SAMPLE_USER_JID, lid: '11111@lid', name: 'Tester' },
             signalIdentities: [
                 {
-                    identifier: { name: SAMPLE_REMOTE_JID, deviceId: 0 },
-                    identifierKey: pub33(0x20)
+                    identifier: { name: '11111@lid', deviceId: 0 },
+                    identifierKey: pub33(0xa1)
                 }
             ],
+            myAppStateKeyId: Buffer.from(fb(0xde, 4)).toString('base64'),
             firstUnuploadedPreKeyId: 11,
             nextPreKeyId: 30,
             platform: 'android',
@@ -108,15 +109,12 @@ export function fakeBaileysSnapshot(): BaileysAuthSnapshot {
                 '1': { public: fb(0x61, 32), private: fb(0x62, 32) },
                 '2': { public: fb(0x71, 32), private: fb(0x72, 32) }
             },
+            'identity-key': { '5511888888888.0': pub33(0x20) },
             session: {
                 ['5511888888888:0']: protoToBaileysSession(SESSION_BYTES)
             },
             'sender-key': {
-                [`${SAMPLE_GROUP_ID}::5511999999999:0`]: protoToBaileysSenderKey(
-                    SENDER_KEY_BYTES,
-                    SAMPLE_GROUP_ID,
-                    { user: '5511999999999', server: 's.whatsapp.net', device: 0 }
-                )
+                [`${SAMPLE_GROUP_ID}::5511999999999:0`]: protoToBaileysSenderKey(SENDER_KEY_BYTES)
             },
             'app-state-sync-key': {
                 [Buffer.from(fb(0xde, 4)).toString('base64')]: {

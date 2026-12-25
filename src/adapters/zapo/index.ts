@@ -17,12 +17,20 @@ const READ: ReadonlySet<IrDomain> = new Set<IrDomain>([
     'privacyTokens',
     'deviceLists',
     'contacts',
-    'messageSecrets'
+    'messageSecrets',
+    'senderKeyDistributions',
+    'lidMappings'
 ])
 
 const WRITE: ReadonlySet<IrDomain> = READ
 
-const capabilities: AdapterCapabilities = { read: READ, write: WRITE }
+const capabilities: AdapterCapabilities = {
+    read: READ,
+    write: WRITE,
+    // zapo keeps one sender-key state per sender
+    lossy: new Set(['senderKeys']),
+    sessionScopes: new Set(['pq'])
+}
 
 export const zapoAdapter: StoreAdapter<ZapoStoreSnapshot, ZapoStoreSnapshot> = {
     id: 'zapo',
@@ -48,6 +56,7 @@ export type {
     ZapoPreKeyRecord,
     ZapoPrivacyToken,
     ZapoRegistrationInfo,
+    ZapoSenderKeyDistribution,
     ZapoSenderKeyEntry,
     ZapoSessionEntry,
     ZapoSignalAddress,

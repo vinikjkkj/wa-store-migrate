@@ -4,21 +4,7 @@ import type { WaSnapshot } from '@ir'
 
 import { baileysFromCanonical } from './from-canonical.js'
 import { baileysToCanonical } from './to-canonical.js'
-import type { BaileysAuthSnapshot } from './types.js'
-
-const READ: ReadonlySet<IrDomain> = new Set<IrDomain>([
-    'identity',
-    'signedPreKey',
-    'preKeys',
-    'signalIdentities',
-    'sessions',
-    'senderKeys',
-    'appStateSyncKeys',
-    'appStateVersions',
-    'privacyTokens',
-    'deviceLists',
-    'contacts'
-])
+import type { BaileysAuthSnapshot, BaileysWriteOptions } from './types.js'
 
 const WRITE: ReadonlySet<IrDomain> = new Set<IrDomain>([
     'identity',
@@ -27,24 +13,53 @@ const WRITE: ReadonlySet<IrDomain> = new Set<IrDomain>([
     'signalIdentities',
     'sessions',
     'senderKeys',
+    'senderKeyDistributions',
     'appStateSyncKeys',
     'appStateVersions',
     'privacyTokens',
-    'deviceLists'
+    'deviceLists',
+    'lidMappings',
+    'messageSecrets'
 ])
 
-// Lossy: skipped/out-of-order message keys per chain are dropped on session
-// conversion (baileys' raw HKDF seed format vs proto pre-derived triples).
-// Sender-keys: baileys stores up to 5 historical states; we keep only the
-// most recent (matching libsignal `getSenderKeyState`). privacyTokens lose
-// sub-second precision on the timestamp round-trip.
-const LOSSY: ReadonlySet<IrDomain> = new Set<IrDomain>(['sessions', 'senderKeys', 'privacyTokens'])
+const READ: ReadonlySet<IrDomain> = new Set<IrDomain>([...WRITE, 'contacts'])
 
-const capabilities: AdapterCapabilities = { read: READ, write: WRITE, lossy: LOSSY }
+// Sessions: libsignal-node stores the seed of a skipped message. whatsmeow, zapo
+// and WhatsApp Web only have the keys derived from it, so those are dropped.
+// privacyTokens lose sub-second precision.
+const LOSSY: ReadonlySet<IrDomain> = new Set<IrDomain>(['sessions', 'privacyTokens'])
 
-export const baileysAdapter: StoreAdapter<BaileysAuthSnapshot, BaileysAuthSnapshot> = {
+const capabilities: AdapterCapabilities = {
+    read: READ,
+    write: WRITE,
+    lossy: LOSSY,
+    sessionScopes: new Set(['status'])
+}
+
+// What 6.7.x has no record type for.
+const SINCE_V7: ReadonlySet<IrDomain> = new Set<IrDomain>([
+    'privacyTokens',
+    'deviceLists',
+    'lidMappings',
+    'messageSecrets'
+])
+
+const capabilitiesV6: AdapterCapabilities = {
+    read: READ,
+    write: new Set([...WRITE].filter((domain) => !SINCE_V7.has(domain))),
+    lossy: LOSSY
+}
+
+export const baileysAdapter: StoreAdapter<
+    BaileysAuthSnapshot,
+    BaileysAuthSnapshot,
+    BaileysWriteOptions
+> = {
     id: 'baileys',
     capabilities,
+    capabilitiesFor(options?: BaileysWriteOptions): AdapterCapabilities {
+        return options?.targetVersion === '6' ? capabilitiesV6 : capabilities
+    },
     toCanonical(input: BaileysAuthSnapshot): WaSnapshot {
         // Accept both shapes: already-revived `Uint8Array` and the
         // baileys `{type:'Buffer', data:'<base64>'}` JSON shape (common
@@ -52,11 +67,12 @@ export const baileysAdapter: StoreAdapter<BaileysAuthSnapshot, BaileysAuthSnapsh
         // skipping the `bufferJsonReviver` opportunity).
         return baileysToCanonical(coerceBufferJson(input))
     },
-    fromCanonical(snapshot: WaSnapshot): BaileysAuthSnapshot {
-        return baileysFromCanonical(snapshot)
+    fromCanonical(snapshot: WaSnapshot, options?: BaileysWriteOptions): BaileysAuthSnapshot {
+        return baileysFromCanonical(snapshot, options)
     }
 }
 
+export { baileysFileName, type BaileysKeyType, parseBaileysFileName } from './files.js'
 export type {
     BaileysADVSignedDeviceIdentity,
     BaileysAppStateSyncKeyData,
@@ -65,8 +81,10 @@ export type {
     BaileysContact,
     BaileysKeyPair,
     BaileysLTHashState,
+    BaileysMessageSecretEntry,
     BaileysSignalDataSet,
     BaileysSignalIdentity,
     BaileysSignedKeyPair,
-    BaileysTcTokenEntry
+    BaileysTcTokenEntry,
+    BaileysWriteOptions
 } from './types.js'

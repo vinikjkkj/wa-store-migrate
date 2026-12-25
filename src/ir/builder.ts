@@ -10,6 +10,8 @@ import {
     type IrContact,
     type IrDeviceList,
     type IrIdentity,
+    type IrKyberPreKey,
+    type IrLidMapping,
     type IrLTHashState,
     type IrMessageSecret,
     type IrPreKey,
@@ -41,6 +43,11 @@ export class SnapshotBuilder {
 
     addPreKeys(preKeys: Iterable<IrPreKey>): this {
         for (const k of preKeys) this.snap.preKeys.set(k.keyId, k)
+        return this
+    }
+
+    addKyberPreKey(preKey: IrKyberPreKey): this {
+        this.snap.kyberPreKeys.set(preKey.keyId, preKey)
         return this
     }
 
@@ -96,6 +103,11 @@ export class SnapshotBuilder {
 
     addDeviceList(list: IrDeviceList): this {
         this.snap.deviceLists.set(list.userJid, list)
+        return this
+    }
+
+    addLidMapping(mapping: IrLidMapping): this {
+        this.snap.lidMappings.set(mapping.lid, mapping)
         return this
     }
 
