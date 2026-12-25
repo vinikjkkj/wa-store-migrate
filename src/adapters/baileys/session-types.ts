@@ -4,9 +4,11 @@ export type MaybeSessionBytes = Uint8Array | string
 
 export interface BaileysChainKey {
     readonly counter: number
-    readonly key: MaybeSessionBytes
+    /** Missing once the ratchet has moved on; only `messageKeys` are left then. */
+    readonly key?: MaybeSessionBytes
 }
 
+/** Skipped messages: counter → 32-byte seed the message keys are derived from. */
 export type BaileysMessageKeys = Readonly<Record<string, MaybeSessionBytes>>
 
 export interface BaileysChain {
@@ -45,7 +47,8 @@ export interface BaileysPendingPreKey {
 }
 
 export interface BaileysSerializedSessionEntry {
-    readonly registrationId: number
+    /** Missing in records from before `version: 'v1'`, which keep it on the record. */
+    readonly registrationId?: number
     readonly currentRatchet: BaileysCurrentRatchet
     readonly indexInfo: BaileysIndexInfo
     readonly _chains: Readonly<Record<string, BaileysChain>>
@@ -55,7 +58,8 @@ export interface BaileysSerializedSessionEntry {
 export interface BaileysSerializedSessionRecord {
     readonly _sessions: Readonly<Record<string, BaileysSerializedSessionEntry>>
     /** Currently always `'v1'` in libsignal-node; widened for forward-compat. */
-    readonly version: string
+    readonly version?: string
+    readonly registrationId?: number
 }
 
 // `SenderKeyRecord.serialize()` returns `SenderKeyStateStructure[]`.

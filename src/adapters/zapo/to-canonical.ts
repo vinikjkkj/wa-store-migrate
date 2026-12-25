@@ -1,5 +1,6 @@
 import { encodeSenderKeyRecord, encodeSignalSessionRecord } from 'zapo-js/signal'
 
+import { normalizeWaServer, splitWaJid, waUser } from '@codec/address'
 import { toBase64 } from '@codec/bytes'
 import {
     emptySnapshot,
@@ -16,22 +17,27 @@ import {
     type IrPreKey,
     type IrPrivacyToken,
     type IrSignedPreKey,
-    type WaSnapshot
+    type WaSnapshot,
+    type WaSnapshotMutable
 } from '@ir'
 
-import type { ZapoSignalAddress, ZapoStoreSnapshot } from './types.js'
+import type { ZapoContact, ZapoSignalAddress, ZapoStoreSnapshot } from './types.js'
 
 function addrKey(a: ZapoSignalAddress): string {
     return irAddressKey(toIrAddress(a))
 }
 
+// zapo files the post-quantum session of a device under a server of its own
+const PQ_SERVER = 'lid_pq'
+/** Jid of the privacy-token row that holds the account's cs-token salt. */
+const NCT_SALT_JID = '__nct_salt__'
+
 function toIrAddress(a: ZapoSignalAddress): IrAddress {
-    const out: { user: string; device: number; server?: 'lid' | 's.whatsapp.net' } = {
-        user: a.user,
-        device: a.device
+    if (a.server === PQ_SERVER) {
+        return { user: a.user, device: a.device, server: 'lid', scope: 'pq' }
     }
-    if (a.server === 'lid' || a.server === 's.whatsapp.net') out.server = a.server
-    return out
+    const server = a.server === undefined ? null : normalizeWaServer(a.server)
+    return { user: a.user, device: a.device, ...(server ? { server } : {}) }
 }
 
 function toIrGroupSender(groupId: string, sender: ZapoSignalAddress): IrGroupSender {
@@ -40,6 +46,7 @@ function toIrGroupSender(groupId: string, sender: ZapoSignalAddress): IrGroupSen
 
 function identityFromCreds(input: ZapoStoreSnapshot): IrIdentity {
     const c = input.credentials
+    const nctSalt = input.privacyTokens?.find((t) => t.jid === NCT_SALT_JID)?.nctSalt
     return {
         noiseKeyPair: c.noiseKeyPair,
         signedIdentityKeyPair: c.registrationInfo.identityKeyPair,
@@ -66,7 +73,9 @@ function identityFromCreds(input: ZapoStoreSnapshot): IrIdentity {
         ...(c.meDisplayName ? { meDisplayName: c.meDisplayName } : {}),
         ...(c.platform ? { platform: c.platform } : {}),
         ...(c.routingInfo ? { routingInfo: c.routingInfo } : {}),
-        ...(c.accountCreationTs !== undefined ? { accountCreationTs: c.accountCreationTs } : {})
+        ...(c.accountCreationTs !== undefined ? { accountCreationTs: c.accountCreationTs } : {}),
+        ...(c.loginCounter !== undefined ? { loginCounter: c.loginCounter } : {}),
+        ...(nctSalt ? { nctSalt } : {})
     }
 }
 
@@ -78,6 +87,17 @@ function signedPreKey(input: ZapoStoreSnapshot): IrSignedPreKey {
         signature: spk.signature,
         ...(spk.uploaded !== undefined ? { uploaded: spk.uploaded } : { uploaded: true })
     }
+}
+
+// zapo has no LID table; the pairs are in its contacts: 0.x keeps the LID on the
+// phone-number contact, 1.x the phone number on the LID contact.
+function addLidMapping(snap: WaSnapshotMutable, c: ZapoContact): void {
+    const isLid = splitWaJid(c.jid).server === 'lid'
+    const lid = isLid ? c.jid : c.lid
+    const pn = isLid ? c.phoneNumber : c.jid
+    if (!lid || !pn || splitWaJid(pn).server === 'lid') return
+    const key = waUser(lid)
+    snap.lidMappings.set(key, { lid: key, pn: waUser(pn) })
 }
 
 export function zapoToCanonical(input: ZapoStoreSnapshot): WaSnapshot {
@@ -120,6 +140,15 @@ export function zapoToCanonical(input: ZapoStoreSnapshot): WaSnapshot {
         }
     }
 
+    for (const d of input.senderKeyDistributions ?? []) {
+        const groupSender = toIrGroupSender(d.groupId, d.sender)
+        snap.senderKeyDistributions.set(irGroupSenderKey(groupSender), {
+            groupSender,
+            keyId: d.keyId,
+            timestampMs: d.timestampMs
+        })
+    }
+
     if (input.appState) {
         for (const k of input.appState.keys) {
             const ir: IrAppStateSyncKey = {
@@ -145,12 +174,15 @@ export function zapoToCanonical(input: ZapoStoreSnapshot): WaSnapshot {
 
     if (input.privacyTokens) {
         for (const t of input.privacyTokens) {
+            if (t.jid === NCT_SALT_JID) continue
             const pt: IrPrivacyToken = {
                 jid: t.jid,
                 ...(t.tcToken ? { token: t.tcToken } : {}),
-                ...(t.tcTokenTimestamp !== undefined ? { timestampMs: t.tcTokenTimestamp } : {}),
+                ...(t.tcTokenTimestamp !== undefined
+                    ? { timestampMs: t.tcTokenTimestamp * 1000 }
+                    : {}),
                 ...(t.tcTokenSenderTimestamp !== undefined
-                    ? { senderTimestampMs: t.tcTokenSenderTimestamp }
+                    ? { senderTimestampMs: t.tcTokenSenderTimestamp * 1000 }
                     : {}),
                 ...(t.nctSalt ? { nctSalt: t.nctSalt } : {})
             }
@@ -163,7 +195,8 @@ export function zapoToCanonical(input: ZapoStoreSnapshot): WaSnapshot {
             const ir: IrDeviceList = {
                 userJid: dl.userJid,
                 deviceJids: dl.deviceJids,
-                updatedAtMs: dl.updatedAtMs
+                updatedAtMs: dl.updatedAtMs,
+                ...(dl.altUserJid ? { altUserJid: dl.altUserJid } : {})
             }
             snap.deviceLists.set(dl.userJid, ir)
         }
@@ -177,9 +210,11 @@ export function zapoToCanonical(input: ZapoStoreSnapshot): WaSnapshot {
                 ...(c.pushName ? { pushName: c.pushName } : {}),
                 ...(c.lid ? { lid: c.lid } : {}),
                 ...(c.phoneNumber ? { phoneNumber: c.phoneNumber } : {}),
+                ...(c.username ? { username: c.username } : {}),
                 lastUpdatedMs: c.lastUpdatedMs
             }
             snap.contacts.set(c.jid, ir)
+            addLidMapping(snap, c)
         }
     }
 

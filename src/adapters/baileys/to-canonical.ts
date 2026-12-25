@@ -1,25 +1,47 @@
-import { parseLibsignalAddress } from '@codec/address'
+import {
+    joinWaJid,
+    normalizeWaServer,
+    parseLibsignalAddress,
+    serverFromAgent,
+    splitWaJid,
+    waUser
+} from '@codec/address'
 import { bufferJsonReviver } from '@codec/buffer-json'
 import { asBytes, fromBase64 } from '@codec/bytes'
+import { ownSenderKeyIds } from '@codec/own-keys'
+import { deriveMissingMessageKeys } from '@codec/signal'
 import {
     emptySnapshot,
+    type IrAddress,
     irAddressKey,
     type IrAppStateSyncKey,
     type IrContact,
     type IrDeviceList,
     irGroupSenderKey,
     type IrIdentity,
+    type IrLidMapping,
     type IrLTHashState,
+    type IrMessageSecret,
     type IrPreKey,
     type IrPrivacyToken,
     type IrSignedPreKey,
-    type WaSnapshot
+    type WaSnapshot,
+    type WaSnapshotMutable
 } from '@ir'
 
-import { fromBaileysProtocolAddress, fromBaileysSenderKeyName } from './address.js'
+import {
+    fromBaileysProtocolAddress,
+    fromBaileysSenderKeyName,
+    fromBaileysSessionId
+} from './address.js'
+import { fromBaileysMessageSecretId } from './message-secret.js'
 import { baileysSenderKeyToProto } from './sender-key.js'
 import type { BaileysSerializedSenderKey, BaileysSerializedSessionRecord } from './session-types.js'
-import { type BaileysSessionLocal, baileysSessionToProto } from './session.js'
+import {
+    type BaileysSessionLocal,
+    baileysSessionToProto,
+    isEmptyBaileysSession
+} from './session.js'
 import type {
     BaileysAuthenticationCreds,
     BaileysAuthSnapshot,
@@ -28,33 +50,114 @@ import type {
     BaileysSignalDataSet
 } from './types.js'
 
-function decodeSessionValue(v: BaileysSessionValue, field: string): BaileysSerializedSessionRecord {
-    if (v instanceof Uint8Array) {
-        const text = Buffer.from(v).toString('utf-8')
-        try {
-            return JSON.parse(text) as BaileysSerializedSessionRecord
-        } catch (e) {
-            throw new Error(`${field}: failed to parse JSON session blob (${(e as Error).message})`)
-        }
+const JSON_OBJECT_START = 0x7b // `{`
+const JSON_ARRAY_START = 0x5b // `[`
+
+/** Rows are libsignal-node JSON, or (7.1+) libsignal proto bytes. */
+function sessionToProto(
+    v: BaileysSessionValue,
+    local: BaileysSessionLocal,
+    field: string
+): Uint8Array | null {
+    const convert = (record: BaileysSerializedSessionRecord): Uint8Array | null =>
+        isEmptyBaileysSession(record) ? null : baileysSessionToProto(record, local)
+    if (!(v instanceof Uint8Array)) return convert(v)
+    if (v.length === 0) return null
+    if (v[0] !== JSON_OBJECT_START) return deriveMissingMessageKeys(v)
+    let parsed: BaileysSerializedSessionRecord
+    try {
+        parsed = JSON.parse(Buffer.from(v).toString('utf-8')) as BaileysSerializedSessionRecord
+    } catch (e) {
+        throw new Error(`${field}: failed to parse JSON session blob (${(e as Error).message})`)
     }
-    return v
+    return convert(parsed)
 }
 
-function decodeSenderKeyValue(v: BaileysSenderKeyValue, field: string): BaileysSerializedSenderKey {
+/** `null` for a record without states: Baileys stores one before it creates the first key. */
+function senderKeyToProto(v: BaileysSenderKeyValue, field: string): Uint8Array | null {
+    let states: BaileysSerializedSenderKey
     if (v instanceof Uint8Array) {
-        const text = Buffer.from(v).toString('utf-8')
+        if (v.length === 0) return null
+        if (v[0] !== JSON_ARRAY_START) return v
         try {
             // baileys stores via `JSON.stringify(states, BufferJSON.replacer)`.
-            const parsed = JSON.parse(text, bufferJsonReviver)
-            if (!Array.isArray(parsed)) throw new Error('expected SenderKeyStateStructure[]')
-            return parsed as BaileysSerializedSenderKey
+            states = JSON.parse(
+                Buffer.from(v).toString('utf-8'),
+                bufferJsonReviver
+            ) as BaileysSerializedSenderKey
         } catch (e) {
             throw new Error(
                 `${field}: failed to parse JSON sender-key blob (${(e as Error).message})`
             )
         }
+    } else {
+        states = v
     }
-    return v
+    return states.length === 0 ? null : baileysSenderKeyToProto(states)
+}
+
+// Phone numbers have at most 15 digits, in practice 13 or fewer; LIDs have 14 or 15.
+const MIN_LID_DIGITS = 14
+
+const LID_REVERSE_SUFFIX = '_reverse'
+
+/**
+ * Tells LID users from phone numbers where Baileys only stores the user:
+ * everywhere in 6.x, and in `device-list` in 7.x.
+ */
+class LidUsers {
+    private readonly lid = new Set<string>()
+    private readonly pn = new Set<string>()
+    /** 6.x: no address in the store names its domain. */
+    public readonly untagged: boolean
+
+    public constructor(input: BaileysAuthSnapshot) {
+        const { keys, creds } = input
+        for (const jid of [creds.me?.id, creds.me?.lid]) if (jid) this.learn(jid)
+        for (const memory of Object.values(keys['sender-key-memory'] ?? {})) {
+            for (const jid of Object.keys(memory ?? {})) this.learn(jid)
+        }
+        for (const jid of Object.keys(keys.tctoken ?? {})) this.learn(jid)
+        for (const [id, value] of Object.entries(keys['lid-mapping'] ?? {})) {
+            if (!value) continue
+            const reverse = id.endsWith(LID_REVERSE_SUFFIX)
+            this.lid.add(waUser(reverse ? id.slice(0, -LID_REVERSE_SUFFIX.length) : value))
+            this.pn.add(waUser(reverse ? value : id))
+        }
+        const addresses = [
+            ...Object.keys(keys.session ?? {}),
+            ...Object.keys(keys['identity-key'] ?? {})
+        ]
+        const tagged = /^(\d+)_1(?:29)?\.\d+/
+        for (const id of addresses) {
+            const m = tagged.exec(id)
+            if (m) this.lid.add(m[1]!)
+        }
+        this.untagged =
+            !keys['lid-mapping'] &&
+            !keys['device-list'] &&
+            !keys['identity-key'] &&
+            !addresses.some((id) => tagged.test(id)) &&
+            !Object.keys(keys['sender-key'] ?? {}).some((id) => /::\d+_\d+::\d+$/.test(id))
+    }
+
+    public has(user: string): boolean {
+        if (this.lid.has(user)) return true
+        return !this.pn.has(user) && /^\d+$/.test(user) && user.length >= MIN_LID_DIGITS
+    }
+
+    /** Restores the server a 6.x address lost. */
+    public tag(addr: IrAddress): IrAddress {
+        return this.untagged && !addr.server && this.has(addr.user)
+            ? { ...addr, server: 'lid' }
+            : addr
+    }
+
+    private learn(jid: string): void {
+        const { user, server } = splitWaJid(jid)
+        if (server === 'lid' || server === 'hosted.lid') this.lid.add(user)
+        else if (server === 's.whatsapp.net' || server === 'hosted') this.pn.add(user)
+    }
 }
 
 function identityFromCreds(creds: BaileysAuthenticationCreds): IrIdentity {
@@ -111,7 +214,10 @@ function identityFromCreds(creds: BaileysAuthenticationCreds): IrIdentity {
         ...(creds.routingInfo ? { routingInfo: creds.routingInfo } : {}),
         ...(creds.accountSyncCounter !== undefined
             ? { accountSyncCounter: creds.accountSyncCounter }
-            : {})
+            : {}),
+        nextPreKeyId: creds.nextPreKeyId,
+        firstUnuploadedPreKeyId: creds.firstUnuploadedPreKeyId,
+        ...(creds.myAppStateKeyId ? { appStateKeyId: fromBase64(creds.myAppStateKeyId) } : {})
     }
 }
 
@@ -150,12 +256,31 @@ function preKeysFromKeys(
     return out
 }
 
-function signalIdentitiesFromCreds(creds: BaileysAuthenticationCreds): Map<string, Uint8Array> {
+function parseIdentifier(name: string, deviceId: number): IrAddress | null {
+    // Baileys stores our own JID here, device included, and leaves `deviceId` 0
+    const { user, device, server } = splitWaJid(name)
+    if (!user) return null
+    const underscore = /_(\d+)$/.exec(name.split('@')[0]!.split(':')[0]!)
+    const domain = normalizeWaServer(server) ?? serverFromAgent(Number(underscore?.[1] ?? 0))
+    return {
+        user,
+        device: deviceId || device,
+        // like the session and identity rows, which do not name this server either
+        ...(domain && domain !== 's.whatsapp.net' ? { server: domain } : {})
+    }
+}
+
+function signalIdentitiesFrom(
+    creds: BaileysAuthenticationCreds,
+    keys: BaileysSignalDataSet
+): Map<string, Uint8Array> {
     const out = new Map<string, Uint8Array>()
-    if (!creds.signalIdentities) return out
-    for (const id of creds.signalIdentities) {
-        const addr = parseLibsignalAddress(`${id.identifier.name}:${id.identifier.deviceId}`)
-        out.set(irAddressKey(addr), id.identifierKey)
+    for (const id of creds.signalIdentities ?? []) {
+        const addr = parseIdentifier(id.identifier.name, id.identifier.deviceId)
+        if (addr) out.set(irAddressKey(addr), id.identifierKey)
+    }
+    for (const [id, key] of Object.entries(keys['identity-key'] ?? {})) {
+        if (key) out.set(irAddressKey(fromBaileysProtocolAddress(id)), key)
     }
     return out
 }
@@ -202,35 +327,105 @@ function appStateVersionsFromKeys(keys: BaileysSignalDataSet): Map<string, IrLTH
     return out
 }
 
+function secondsToMs(value: string | number | undefined): number | undefined {
+    const n = typeof value === 'string' ? Number(value) : value
+    return n !== undefined && Number.isFinite(n) ? n * 1000 : undefined
+}
+
 function privacyTokensFromKeys(keys: BaileysSignalDataSet): Map<string, IrPrivacyToken> {
     const out = new Map<string, IrPrivacyToken>()
     const dict = keys.tctoken
     if (!dict) return out
     for (const [jid, entry] of Object.entries(dict)) {
-        if (!entry) continue
-        const ts = typeof entry.timestamp === 'string' ? Number(entry.timestamp) : entry.timestamp
+        // `__index` lists the other ids of this record type
+        if (!entry || !jid.includes('@')) continue
+        const ts = secondsToMs(entry.timestamp)
+        const senderTs = secondsToMs(entry.senderTimestamp)
+        const token = asBytes(entry.token, `tctoken[${jid}].token`)
+        // an expired token is emptied, but `senderTimestamp` stays
+        if (token.length === 0 && senderTs === undefined) continue
         out.set(jid, {
             jid,
-            token: asBytes(entry.token, `tctoken[${jid}].token`),
-            ...(ts !== undefined && Number.isFinite(ts) ? { timestampMs: ts * 1000 } : {})
+            ...(token.length > 0 ? { token } : {}),
+            ...(ts !== undefined ? { timestampMs: ts } : {}),
+            ...(senderTs !== undefined ? { senderTimestampMs: senderTs } : {})
         })
     }
     return out
 }
 
-function deviceListsFromKeys(keys: BaileysSignalDataSet): Map<string, IrDeviceList> {
+function deviceListsFromKeys(
+    keys: BaileysSignalDataSet,
+    lidUsers: LidUsers
+): Map<string, IrDeviceList> {
     const out = new Map<string, IrDeviceList>()
-    const dict = keys['device-list']
-    if (!dict) return out
-    for (const [userJid, deviceJids] of Object.entries(dict)) {
-        if (!deviceJids) continue
+    for (const [id, devices] of Object.entries(keys['device-list'] ?? {})) {
+        if (!devices) continue
+        const { user, server: given } = splitWaJid(id)
+        const server = given || (lidUsers.has(user) ? 'lid' : 's.whatsapp.net')
+        const userJid = joinWaJid(user, 0, server)
         out.set(userJid, {
             userJid,
-            deviceJids: [...deviceJids],
+            // Baileys stores device numbers; wa-store-migrate <= 0.1.2 wrote JIDs
+            deviceJids: devices.map((d) =>
+                d.includes('@') ? d : joinWaJid(user, Number(d) || 0, server)
+            ),
             updatedAtMs: 0
         })
     }
     return out
+}
+
+function lidMappingsFromKeys(keys: BaileysSignalDataSet): Map<string, IrLidMapping> {
+    // both directions are stored: `<pn user>` → LID, `<lid user>_reverse` → PN
+    const out = new Map<string, IrLidMapping>()
+    for (const [id, value] of Object.entries(keys['lid-mapping'] ?? {})) {
+        if (!value) continue
+        const reverse = id.endsWith(LID_REVERSE_SUFFIX)
+        const lid = waUser(reverse ? id.slice(0, -LID_REVERSE_SUFFIX.length) : value)
+        const pn = waUser(reverse ? value : id)
+        out.set(lid, { lid, pn })
+    }
+    return out
+}
+
+function messageSecretsFromKeys(keys: BaileysSignalDataSet): Map<string, IrMessageSecret> {
+    const out = new Map<string, IrMessageSecret>()
+    for (const [id, entry] of Object.entries(keys['message-secret'] ?? {})) {
+        if (!entry) continue
+        const parsed = fromBaileysMessageSecretId(id)
+        if (!parsed) continue
+        out.set(parsed.messageId, {
+            ...parsed,
+            secret: asBytes(entry.secret, `message-secret[${id}].secret`),
+            ...(entry.timestampS !== undefined ? { timestampS: entry.timestampS } : {}),
+            ...(entry.expiresAtS !== undefined ? { expiresAtS: entry.expiresAtS } : {})
+        })
+    }
+    return out
+}
+
+/** `sender-key-memory`: the devices that already have our sender key of a group. */
+function addSenderKeyDistributions(snap: WaSnapshotMutable, keys: BaileysSignalDataSet): void {
+    const memory = keys['sender-key-memory']
+    if (!memory) return
+    const own = ownSenderKeyIds(snap)
+    for (const [groupId, devices] of Object.entries(memory)) {
+        const keyId = own.get(groupId)
+        if (keyId === undefined) continue
+        for (const [jid, sent] of Object.entries(devices ?? {})) {
+            if (!sent) continue
+            const { user, device, server } = splitWaJid(jid)
+            const domain = normalizeWaServer(server)
+            if (!domain) continue
+            const groupSender = { groupId, sender: { user, device, server: domain } }
+            snap.senderKeyDistributions.set(irGroupSenderKey(groupSender), {
+                groupSender,
+                keyId,
+                timestampMs: 0
+            })
+        }
+    }
 }
 
 function contactsFromCreds(creds: BaileysAuthenticationCreds): Map<string, IrContact> {
@@ -255,11 +450,14 @@ export function baileysToCanonical(input: BaileysAuthSnapshot): WaSnapshot {
     const signedPreKeyIr = signedPreKeyFromCreds(input.creds)
     const snap = emptySnapshot('baileys', identity, signedPreKeyIr)
     snap.preKeys = preKeysFromKeys(input.keys, input.creds.firstUnuploadedPreKeyId)
-    snap.signalIdentities = signalIdentitiesFromCreds(input.creds)
+    const lidUsers = new LidUsers(input)
+    snap.signalIdentities = signalIdentitiesFrom(input.creds, input.keys)
     snap.appStateSyncKeys = appStateSyncKeysFromKeys(input.keys)
     snap.appStateVersions = appStateVersionsFromKeys(input.keys)
     snap.privacyTokens = privacyTokensFromKeys(input.keys)
-    snap.deviceLists = deviceListsFromKeys(input.keys)
+    snap.deviceLists = deviceListsFromKeys(input.keys, lidUsers)
+    snap.lidMappings = lidMappingsFromKeys(input.keys)
+    snap.messageSecrets = messageSecretsFromKeys(input.keys)
     snap.contacts = contactsFromCreds(input.creds)
 
     const local: BaileysSessionLocal = {
@@ -271,9 +469,9 @@ export function baileysToCanonical(input: BaileysAuthSnapshot): WaSnapshot {
     if (sessionDict) {
         for (const [addrStr, value] of Object.entries(sessionDict)) {
             if (!value) continue
-            const serialized = decodeSessionValue(value, `session[${addrStr}]`)
-            const proto = baileysSessionToProto(serialized, local)
-            const irAddr = parseBaileysSessionKey(addrStr)
+            const proto = sessionToProto(value, local, `session[${addrStr}]`)
+            if (!proto) continue
+            const irAddr = lidUsers.tag(parseBaileysSessionKey(addrStr))
             snap.sessions.set(irAddressKey(irAddr), { address: irAddr, record: { proto } })
         }
     }
@@ -282,22 +480,23 @@ export function baileysToCanonical(input: BaileysAuthSnapshot): WaSnapshot {
     if (senderKeyDict) {
         for (const [encoded, value] of Object.entries(senderKeyDict)) {
             if (!value) continue
-            const states = decodeSenderKeyValue(value, `sender-key[${encoded}]`)
             const parsed = fromBaileysSenderKeyName(encoded)
             if (!parsed) continue
-            const { groupId, sender } = parsed
-            const proto = baileysSenderKeyToProto(states, groupId, sender)
-            const groupSender = { groupId, sender }
+            const proto = senderKeyToProto(value, `sender-key[${encoded}]`)
+            if (!proto) continue
+            const groupSender = { groupId: parsed.groupId, sender: lidUsers.tag(parsed.sender) }
             snap.senderKeys.set(irGroupSenderKey(groupSender), { groupSender, record: { proto } })
         }
     }
 
+    addSenderKeyDistributions(snap, input.keys)
+
     return snap
 }
 
-function parseBaileysSessionKey(key: string): ReturnType<typeof parseLibsignalAddress> {
+function parseBaileysSessionKey(key: string): IrAddress {
     if (key.includes('.') && !key.includes('@')) {
-        return fromBaileysProtocolAddress(key)
+        return fromBaileysSessionId(key)
     }
     return parseLibsignalAddress(key)
 }

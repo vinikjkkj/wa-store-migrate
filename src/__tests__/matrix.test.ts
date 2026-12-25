@@ -37,11 +37,11 @@ const LIBS: ReadonlyArray<LibCase<unknown>> = [
 // Domains that adapters cannot write — drops here are expected and the test
 // should not fail on them. Sourced from the adapter `capabilities.write` set.
 const KNOWN_NON_WRITABLE: Readonly<Record<string, ReadonlySet<string>>> = {
-    baileys: new Set(['contacts', 'messageSecrets']),
+    baileys: new Set(['contacts']),
     'wa-web': new Set(),
     whatsmeow: new Set(['deviceLists']),
     zapo: new Set(),
-    'whatsapp-rust': new Set(['contacts', 'messageSecrets'])
+    'whatsapp-rust': new Set(['contacts'])
 }
 
 describe('all 12 cross-direction routes', () => {

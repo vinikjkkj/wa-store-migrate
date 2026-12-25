@@ -29,6 +29,10 @@ export interface WhatsmeowDeviceRow {
     readonly meLid?: string
     readonly facebookUuid?: string
     readonly initialized?: boolean
+    /** `whatsmeow_device.lid_migration_ts`, seconds. */
+    readonly lidMigrationTs?: number
+    /** `whatsmeow_nct_salt.salt` (schema v14+). */
+    readonly nctSalt?: Uint8Array
 }
 
 export interface WhatsmeowPreKeyRow {
@@ -38,12 +42,13 @@ export interface WhatsmeowPreKeyRow {
 }
 
 export interface WhatsmeowIdentityKeyRow {
-    /** `<user>:<device>` libsignal address. */
+    /** `<user>[_<agent>]:<device>`; agent 1 is a LID, 128 and 129 are hosted. */
     readonly addr: string
     readonly identityKey: Uint8Array
 }
 
 export interface WhatsmeowSessionRow {
+    /** As for identities. HyperMeow appends `_status` or `_pq` for its separate sessions. */
     readonly addr: string
     readonly session: Uint8Array
 }
@@ -80,12 +85,16 @@ export interface WhatsmeowContactRow {
     readonly fullName?: string
     readonly pushName?: string
     readonly businessName?: string
+    /** HyperMeow only. */
+    readonly username?: string
 }
 
 export interface WhatsmeowPrivacyTokenRow {
     readonly userJid: string
     readonly token: Uint8Array
     readonly timestampS: number
+    /** `sender_timestamp` (schema v12+), seconds. */
+    readonly senderTimestampS?: number
 }
 
 export interface WhatsmeowMessageSecretRow {
@@ -95,6 +104,7 @@ export interface WhatsmeowMessageSecretRow {
     readonly key: Uint8Array
 }
 
+/** `whatsmeow_lid_map`: bare users on both sides. */
 export interface WhatsmeowLidMappingRow {
     readonly lid: string
     readonly pn: string

@@ -1,10 +1,14 @@
 import type { StoreAdapter } from '@adapter'
 import { baileysAdapter } from '@adapters/baileys'
-import type { BaileysAuthSnapshot } from '@adapters/baileys/types'
+import type { BaileysAuthSnapshot, BaileysWriteOptions } from '@adapters/baileys/types'
 import { waWebAdapter } from '@adapters/wa-web'
 import type { WaWebSnapshot } from '@adapters/wa-web/types'
 import { whatsappRustAdapter } from '@adapters/whatsapp-rust'
-import type { WhatsappRustSnapshot } from '@adapters/whatsapp-rust/types'
+import type {
+    WhatsappRustInput,
+    WhatsappRustSnapshot,
+    WhatsappRustWriteOptions
+} from '@adapters/whatsapp-rust/types'
 import { whatsmeowAdapter } from '@adapters/whatsmeow'
 import type { WhatsmeowSnapshot } from '@adapters/whatsmeow/types'
 import { zapoAdapter } from '@adapters/zapo'
@@ -27,7 +31,23 @@ export interface LibShapeMap {
     'whatsapp-rust': WhatsappRustSnapshot
 }
 
-export type LibInput<L extends LibId> = LibShapeMap[L]
+/** Options of `fromCanonical` per library. Libraries with one format have none. */
+export interface LibWriteOptionsMap {
+    baileys: BaileysWriteOptions
+    zapo: Record<string, never>
+    'wa-web': Record<string, never>
+    whatsmeow: Record<string, never>
+    'whatsapp-rust': WhatsappRustWriteOptions
+}
+
+export type LibWriteOptions<L extends LibId> = LibWriteOptionsMap[L]
+
+/** What `toCanonical` accepts; whatsapp-rust also takes pre-keys as they are in its database. */
+export interface LibInputMap extends Omit<LibShapeMap, 'whatsapp-rust'> {
+    'whatsapp-rust': WhatsappRustInput
+}
+
+export type LibInput<L extends LibId> = LibInputMap[L]
 export type LibOutput<L extends LibId> = LibShapeMap[L]
 
 export type AdapterRef<L extends LibId = LibId> = L | StoreAdapter<LibInput<L>, LibOutput<L>>

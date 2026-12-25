@@ -68,6 +68,8 @@ type dumpDevice struct {
 	MeLid          string           `json:"meLid,omitempty"`
 	Platform       string           `json:"platform,omitempty"`
 	PushName       string           `json:"pushName,omitempty"`
+	LIDMigrationTS int64            `json:"lidMigrationTs,omitempty"`
+	NCTSalt        string           `json:"nctSalt,omitempty"`
 }
 
 type dumpPreKey struct {
@@ -113,9 +115,31 @@ type dumpAppStateMutationMac struct {
 }
 
 type dumpPrivacyToken struct {
-	UserJid    string `json:"userJid"`
-	Token      string `json:"token"`
-	TimestampS int64  `json:"timestampS"`
+	UserJid          string `json:"userJid"`
+	Token            string `json:"token"`
+	TimestampS       int64  `json:"timestampS"`
+	SenderTimestampS int64  `json:"senderTimestampS,omitempty"`
+}
+
+type dumpContact struct {
+	Jid          string `json:"jid"`
+	FirstName    string `json:"firstName,omitempty"`
+	FullName     string `json:"fullName,omitempty"`
+	PushName     string `json:"pushName,omitempty"`
+	BusinessName string `json:"businessName,omitempty"`
+}
+
+type dumpMessageSecret struct {
+	ChatJid   string `json:"chatJid"`
+	SenderJid string `json:"senderJid"`
+	MessageID string `json:"messageId"`
+	Key       string `json:"key"`
+}
+
+// Bare users, without a server.
+type dumpLIDMapping struct {
+	LID string `json:"lid"`
+	PN  string `json:"pn"`
 }
 
 type dump struct {
@@ -128,6 +152,9 @@ type dump struct {
 	AppStateVersions     []dumpAppStateVersion     `json:"appStateVersions"`
 	AppStateMutationMacs []dumpAppStateMutationMac `json:"appStateMutationMacs"`
 	PrivacyTokens        []dumpPrivacyToken        `json:"privacyTokens"`
+	Contacts             []dumpContact             `json:"contacts"`
+	MessageSecrets       []dumpMessageSecret       `json:"messageSecrets"`
+	LIDMappings          []dumpLIDMapping          `json:"lidMappings"`
 }
 
 func decode(b64 string) []byte {
@@ -309,6 +336,7 @@ func main() {
 	}
 	device.Platform = d.Device.Platform
 	device.PushName = d.Device.PushName
+	device.LIDMigrationTimestamp = d.Device.LIDMigrationTS
 	device.FacebookUUID = uuid.Nil
 	device.Initialized = true
 
@@ -395,6 +423,71 @@ func main() {
 			if err := device.AppState.PutAppStateMutationMACs(ctx, collection, ver[collection], macs); err != nil {
 				fmt.Printf("    putAppStateMutationMACs %s: %v\n", collection, err)
 			}
+		}
+	}
+
+	// whatsmeow looks sessions up by LID, so it has to know who is who first.
+	for _, m := range d.LIDMappings {
+		lid := types.NewJID(m.LID, types.HiddenUserServer)
+		pn := types.NewJID(m.PN, types.DefaultUserServer)
+		if err := device.LIDs.PutLIDMapping(ctx, lid, pn); err != nil {
+			fmt.Printf("    putLIDMapping %s: %v\n", m.LID, err)
+		}
+	}
+
+	for _, t := range d.PrivacyTokens {
+		user, err := parseJID(t.UserJid)
+		if err != nil {
+			fmt.Printf("    privacyToken %s: %v\n", t.UserJid, err)
+			continue
+		}
+		token := store.PrivacyToken{User: user, Token: decode(t.Token), Timestamp: time.Unix(t.TimestampS, 0)}
+		if t.SenderTimestampS != 0 {
+			token.SenderTimestamp = time.Unix(t.SenderTimestampS, 0)
+		}
+		if err := device.PrivacyTokens.PutPrivacyTokens(ctx, token); err != nil {
+			fmt.Printf("    putPrivacyTokens %s: %v\n", t.UserJid, err)
+		}
+	}
+
+	if salt := decode(d.Device.NCTSalt); len(salt) > 0 {
+		if err := device.NCTSalt.PutNCTSalt(ctx, salt); err != nil {
+			fmt.Printf("    putNCTSalt: %v\n", err)
+		}
+	}
+
+	for _, c := range d.Contacts {
+		jid, err := parseJID(c.Jid)
+		if err != nil {
+			fmt.Printf("    contact %s: %v\n", c.Jid, err)
+			continue
+		}
+		if c.FirstName != "" || c.FullName != "" {
+			if err := device.Contacts.PutContactName(ctx, jid, c.FirstName, c.FullName); err != nil {
+				fmt.Printf("    putContactName %s: %v\n", c.Jid, err)
+			}
+		}
+		if c.PushName != "" {
+			if _, _, err := device.Contacts.PutPushName(ctx, jid, c.PushName); err != nil {
+				fmt.Printf("    putPushName %s: %v\n", c.Jid, err)
+			}
+		}
+		if c.BusinessName != "" {
+			if _, _, err := device.Contacts.PutBusinessName(ctx, jid, c.BusinessName); err != nil {
+				fmt.Printf("    putBusinessName %s: %v\n", c.Jid, err)
+			}
+		}
+	}
+
+	for _, m := range d.MessageSecrets {
+		chat, chatErr := parseJID(m.ChatJid)
+		sender, senderErr := parseJID(m.SenderJid)
+		if chatErr != nil || senderErr != nil {
+			fmt.Printf("    messageSecret %s: bad JID\n", m.MessageID)
+			continue
+		}
+		if err := device.MsgSecrets.PutMessageSecret(ctx, chat, sender, m.MessageID, decode(m.Key)); err != nil {
+			fmt.Printf("    putMessageSecret %s: %v\n", m.MessageID, err)
 		}
 	}
 

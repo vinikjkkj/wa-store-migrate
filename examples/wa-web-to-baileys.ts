@@ -14,19 +14,13 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
+import { baileysFileName, type BaileysKeyType } from '@adapters/baileys'
 import type { WaWebSnapshot } from '@adapters/wa-web'
 import { bufferJsonReplacer, bufferJsonReviver } from '@codec/buffer-json'
 import { migrate } from '@migrate'
 
 const IN = process.env.WA_WEB_DUMP ?? '.auth/wa-web-dump-from-web.json'
 const OUT_DIR = process.env.WA_WEB_OUT_DIR ?? '.auth/baileys_from_wa-web'
-
-function fileNameForKey(type: string, id: string): string {
-    // Mirror baileys' useMultiFileAuthState fixFileName:
-    //   `:` → `-`, `/` → `__`. The dump key is the raw libsignal id.
-    const safe = id.replace(/\//g, '__').replace(/:/g, '-')
-    return `${type}-${safe}.json`
-}
 
 async function main(): Promise<void> {
     const text = readFileSync(IN, 'utf-8')
@@ -77,7 +71,7 @@ async function main(): Promise<void> {
         if (!dict) continue
         for (const [id, value] of Object.entries(dict as Record<string, unknown>)) {
             if (value === null || value === undefined) continue
-            const path = resolve(dir, fileNameForKey(type, id))
+            const path = resolve(dir, baileysFileName(type as BaileysKeyType, id))
             await writeFile(path, JSON.stringify(value, bufferJsonReplacer, 2), 'utf-8')
         }
     }

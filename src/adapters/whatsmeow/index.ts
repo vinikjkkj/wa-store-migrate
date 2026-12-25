@@ -1,15 +1,23 @@
 import { decodeAppStateFingerprint, encodeAppStateFingerprint } from 'zapo-js/appstate'
 
 import type { AdapterCapabilities, IrDomain, StoreAdapter } from '@adapter'
-import { parseLibsignalAddress } from '@codec/address'
+import {
+    agentFromServer,
+    parseIdentityKey,
+    parseLibsignalAddress,
+    serverFromAgent,
+    waUser
+} from '@codec/address'
 import {
     emptySnapshot,
+    type IrAddress,
     irAddressKey,
     type IrAppStateSyncKey,
     irGroupSenderKey,
     type IrIdentity,
     type IrLTHashState,
     type IrPreKey,
+    type IrSessionScope,
     type IrSignedPreKey,
     type WaSnapshot
 } from '@ir'
@@ -33,12 +41,18 @@ const READ: ReadonlySet<IrDomain> = new Set<IrDomain>([
     'appStateVersions',
     'contacts',
     'privacyTokens',
-    'messageSecrets'
+    'messageSecrets',
+    'lidMappings'
 ])
 
 const WRITE: ReadonlySet<IrDomain> = READ
 
-const capabilities: AdapterCapabilities = { read: READ, write: WRITE }
+const capabilities: AdapterCapabilities = {
+    read: READ,
+    write: WRITE,
+    // HyperMeow keeps these under addresses of their own; whatsmeow ignores the rows
+    sessionScopes: new Set(['status', 'pq'])
+}
 
 function identityFromDevice(snap: WhatsmeowSnapshot): IrIdentity {
     const d = snap.device
@@ -66,7 +80,9 @@ function identityFromDevice(snap: WhatsmeowSnapshot): IrIdentity {
         ...(d.meJid ? { meJid: d.meJid } : {}),
         ...(d.meLid ? { meLid: d.meLid } : {}),
         ...(d.pushName ? { meDisplayName: d.pushName } : {}),
-        ...(d.platform ? { platform: d.platform } : {})
+        ...(d.platform ? { platform: d.platform } : {}),
+        ...(d.nctSalt ? { nctSalt: d.nctSalt } : {}),
+        ...(d.lidMigrationTs ? { lidMigrationTs: d.lidMigrationTs } : {})
     }
 }
 
@@ -88,34 +104,23 @@ function fingerprintFromBytes(bytes: Uint8Array | undefined) {
     return decoded
 }
 
-// whatsmeow keys its stores by `<user>[_<agent>]:<device>` (agent=1 for LID).
-function formatWhatsmeowAddr(addr: {
-    user: string
-    device: number
-    server?: 'lid' | 's.whatsapp.net'
-}): string {
-    const isLid = addr.server === 'lid'
-    const signalUser = isLid ? `${addr.user}_1` : addr.user
-    return `${signalUser}:${addr.device}`
+// whatsmeow keys its stores by `<user>[_<agent>]:<device>` (agent=1 for LID,
+// 128/129 for hosted devices). HyperMeow adds `_status` or `_pq` at the end.
+function formatWhatsmeowAddr(addr: IrAddress): string {
+    const agent = agentFromServer(addr.server)
+    const scope = addr.scope ? `_${addr.scope}` : ''
+    return `${addr.user}${agent !== undefined ? `_${agent}` : ''}:${addr.device}${scope}`
 }
 
-function parseWhatsmeowAddr(s: string) {
-    if (s.includes('@')) return parseLibsignalAddress(s)
-    const colon = s.lastIndexOf(':')
-    if (colon < 0) return parseLibsignalAddress(s)
-    const head = s.slice(0, colon)
-    const device = Number(s.slice(colon + 1))
-    if (!Number.isFinite(device)) return parseLibsignalAddress(s)
-    const underscore = head.lastIndexOf('_')
-    if (underscore < 0) {
-        return { user: head, device }
-    }
-    const dt = Number(head.slice(underscore + 1))
-    if (!Number.isFinite(dt)) return parseLibsignalAddress(s)
+function parseWhatsmeowAddr(s: string): IrAddress {
+    const m = /^([^@:_]+)(?:_(\d+))?:(\d+)(?:_(status|pq))?$/.exec(s)
+    if (!m) return parseLibsignalAddress(s)
+    const server = serverFromAgent(Number(m[2] ?? 0))
     return {
-        user: head.slice(0, underscore),
-        device,
-        ...(dt === 1 ? { server: 'lid' as const } : {})
+        user: m[1]!,
+        device: Number(m[3]),
+        ...(server ? { server } : {}),
+        ...(m[4] ? { scope: m[4] as IrSessionScope } : {})
     }
 }
 
@@ -134,7 +139,7 @@ export const whatsmeowAdapter: StoreAdapter<WhatsmeowSnapshot, WhatsmeowSnapshot
 
         if (input.identities) {
             for (const id of input.identities) {
-                snap.signalIdentities.set(id.addr, id.identityKey)
+                snap.signalIdentities.set(irAddressKey(parseWhatsmeowAddr(id.addr)), id.identityKey)
             }
         }
 
@@ -204,7 +209,8 @@ export const whatsmeowAdapter: StoreAdapter<WhatsmeowSnapshot, WhatsmeowSnapshot
                         ? { displayName: c.fullName ?? c.firstName }
                         : {}),
                     ...(c.pushName ? { pushName: c.pushName } : {}),
-                    ...(c.businessName ? { verifiedName: c.businessName } : {})
+                    ...(c.businessName ? { verifiedName: c.businessName } : {}),
+                    ...(c.username ? { username: c.username } : {})
                 })
             }
         }
@@ -214,7 +220,8 @@ export const whatsmeowAdapter: StoreAdapter<WhatsmeowSnapshot, WhatsmeowSnapshot
                 snap.privacyTokens.set(t.userJid, {
                     jid: t.userJid,
                     token: t.token,
-                    timestampMs: t.timestampS * 1000
+                    timestampMs: t.timestampS * 1000,
+                    ...(t.senderTimestampS ? { senderTimestampMs: t.senderTimestampS * 1000 } : {})
                 })
             }
         }
@@ -228,6 +235,11 @@ export const whatsmeowAdapter: StoreAdapter<WhatsmeowSnapshot, WhatsmeowSnapshot
                     secret: m.key
                 })
             }
+        }
+
+        for (const m of input.lidMappings ?? []) {
+            const lid = waUser(m.lid)
+            snap.lidMappings.set(lid, { lid, pn: waUser(m.pn) })
         }
 
         return snap
@@ -245,7 +257,9 @@ export const whatsmeowAdapter: StoreAdapter<WhatsmeowSnapshot, WhatsmeowSnapshot
             ...(id.platform ? { platform: id.platform } : {}),
             ...(id.meDisplayName ? { pushName: id.meDisplayName } : {}),
             ...(id.meJid ? { meJid: id.meJid } : {}),
-            ...(id.meLid ? { meLid: id.meLid } : {})
+            ...(id.meLid ? { meLid: id.meLid } : {}),
+            ...(id.nctSalt ? { nctSalt: id.nctSalt } : {}),
+            ...(id.lidMigrationTs !== undefined ? { lidMigrationTs: id.lidMigrationTs } : {})
         }
 
         const out: {
@@ -264,8 +278,8 @@ export const whatsmeowAdapter: StoreAdapter<WhatsmeowSnapshot, WhatsmeowSnapshot
             }))
         }
         if (snap.signalIdentities.size > 0) {
-            out.identities = [...snap.signalIdentities].map(([addr, identityKey]) => ({
-                addr,
+            out.identities = [...snap.signalIdentities].map(([key, identityKey]) => ({
+                addr: formatWhatsmeowAddr(parseIdentityKey(key)),
                 identityKey
             }))
         }
@@ -318,7 +332,8 @@ export const whatsmeowAdapter: StoreAdapter<WhatsmeowSnapshot, WhatsmeowSnapshot
                 jid: c.jid,
                 ...(c.displayName ? { fullName: c.displayName } : {}),
                 ...(c.pushName ? { pushName: c.pushName } : {}),
-                ...(c.verifiedName ? { businessName: c.verifiedName } : {})
+                ...(c.verifiedName ? { businessName: c.verifiedName } : {}),
+                ...(c.username ? { username: c.username } : {})
             }))
         }
         if (snap.privacyTokens.size > 0) {
@@ -327,7 +342,10 @@ export const whatsmeowAdapter: StoreAdapter<WhatsmeowSnapshot, WhatsmeowSnapshot
                 .map((t) => ({
                     userJid: t.jid,
                     token: t.token,
-                    timestampS: Math.floor((t.timestampMs ?? 0) / 1000)
+                    timestampS: Math.floor((t.timestampMs ?? 0) / 1000),
+                    ...(t.senderTimestampMs !== undefined
+                        ? { senderTimestampS: Math.floor(t.senderTimestampMs / 1000) }
+                        : {})
                 }))
         }
         if (snap.messageSecrets.size > 0) {
@@ -337,6 +355,9 @@ export const whatsmeowAdapter: StoreAdapter<WhatsmeowSnapshot, WhatsmeowSnapshot
                 messageId: m.messageId,
                 key: m.secret
             }))
+        }
+        if (snap.lidMappings.size > 0) {
+            out.lidMappings = [...snap.lidMappings.values()].map(({ lid, pn }) => ({ lid, pn }))
         }
 
         return out

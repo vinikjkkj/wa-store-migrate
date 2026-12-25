@@ -8,7 +8,17 @@ export {
     stripPrefix33,
     toBase64
 } from './bytes.js'
-export { parseLibsignalAddress, toLibsignalAddress } from './address.js'
+export {
+    agentFromServer,
+    joinWaJid,
+    normalizeWaJid,
+    normalizeWaServer,
+    parseLibsignalAddress,
+    serverFromAgent,
+    splitWaJid,
+    toLibsignalAddress,
+    waUser
+} from './address.js'
 export {
     bufferJsonReplacer,
     bufferJsonReviver,
@@ -16,3 +26,16 @@ export {
     encodeBufferJson,
     encodeBytesAsBase64
 } from './buffer-json.js'
+export type { SenderKeyState, SessionMessageKey } from './signal.js'
+export {
+    addMessageKeySeeds,
+    closedChainKey,
+    decodeSenderKeyStates,
+    deriveMissingMessageKeys,
+    deriveSenderMessageKey,
+    deriveSessionMessageKey,
+    encodeSenderKeyStates,
+    messageKeySeeds,
+    withDerivedSenderKeys,
+    withSeededSenderKeys
+} from './signal.js'
