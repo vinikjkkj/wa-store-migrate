@@ -1,30 +1,36 @@
 // Baileys keys sessions/identities/sender-keys by `<user>[_<agent>].<device>`,
-// where agent encodes the WA domainType (LID=1, PN=0/absent). Diverges from
-// the generic IR address shape — bridged here.
+// where agent encodes the WA domainType (LID=1, hosted=128/129, PN=0/absent).
+// Diverges from the generic IR address shape — bridged here.
+//
+// 6.x drops the domain: a LID user is written as `<lid user>.<device>`, just
+// like a phone number.
 
-import type { IrAddress } from '@ir/address'
+import { agentFromServer, serverFromAgent } from '@codec/address'
+import type { IrAddress, IrServer } from '@ir/address'
 
-const WHATSAPP_DOMAIN_TYPE = 0
-const LID_DOMAIN_TYPE = 1
+const STATUS_SUFFIX = '_status'
 
-function serverToDomainType(server: IrAddress['server']): number {
-    return server === 'lid' ? LID_DOMAIN_TYPE : WHATSAPP_DOMAIN_TYPE
+function signalUser(addr: IrAddress, withDomain: boolean): string {
+    const agent = withDomain ? agentFromServer(addr.server) : undefined
+    return agent !== undefined ? `${addr.user}_${agent}` : addr.user
 }
 
-function domainTypeToServer(dt: number): 'lid' | 's.whatsapp.net' | undefined {
-    return dt === LID_DOMAIN_TYPE ? 'lid' : undefined
+export function toBaileysProtocolAddress(addr: IrAddress, withDomain = true): string {
+    return `${signalUser(addr, withDomain)}.${addr.device}`
 }
 
-export function toBaileysProtocolAddress(addr: IrAddress): string {
-    const dt = serverToDomainType(addr.server)
-    const signalUser = dt !== WHATSAPP_DOMAIN_TYPE ? `${addr.user}_${dt}` : addr.user
-    return `${signalUser}.${addr.device}`
+/** Id of a `session` row. Since 7.2 status updates have a session of their own. */
+export function toBaileysSessionId(addr: IrAddress, withDomain = true): string {
+    const base = toBaileysProtocolAddress(addr, withDomain)
+    return addr.scope === 'status' ? `${base}${STATUS_SUFFIX}` : base
 }
 
-export function toBaileysSenderKeyName(groupId: string, sender: IrAddress): string {
-    const dt = serverToDomainType(sender.server)
-    const signalUser = dt !== WHATSAPP_DOMAIN_TYPE ? `${sender.user}_${dt}` : sender.user
-    return `${groupId}::${signalUser}::${sender.device}`
+export function toBaileysSenderKeyName(
+    groupId: string,
+    sender: IrAddress,
+    withDomain = true
+): string {
+    return `${groupId}::${signalUser(sender, withDomain)}::${sender.device}`
 }
 
 export function fromBaileysProtocolAddress(key: string): IrAddress {
@@ -40,14 +46,14 @@ export function fromBaileysProtocolAddress(key: string): IrAddress {
         throw new SyntaxError(`baileys protocol address: bad device "${deviceStr}" in "${key}"`)
     }
     let user = head
-    let server: 'lid' | 's.whatsapp.net' | undefined
+    let server: IrServer | undefined
     const underscore = head.lastIndexOf('_')
     if (underscore >= 0) {
         const dtStr = head.slice(underscore + 1)
         const dt = Number(dtStr)
         if (Number.isFinite(dt)) {
             user = head.slice(0, underscore)
-            server = domainTypeToServer(dt)
+            server = serverFromAgent(dt)
         }
     }
     return {
@@ -55,6 +61,11 @@ export function fromBaileysProtocolAddress(key: string): IrAddress {
         device,
         ...(server !== undefined ? { server } : {})
     }
+}
+
+export function fromBaileysSessionId(id: string): IrAddress {
+    if (!id.endsWith(STATUS_SUFFIX)) return fromBaileysProtocolAddress(id)
+    return { ...fromBaileysProtocolAddress(id.slice(0, -STATUS_SUFFIX.length)), scope: 'status' }
 }
 
 export function fromBaileysSenderKeyName(

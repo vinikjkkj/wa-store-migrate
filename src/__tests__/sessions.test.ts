@@ -185,7 +185,8 @@ test('baileys session: previous sessions survive proto -> baileys -> proto', () 
     const entries = Object.values(serialized._sessions)
     assert.equal(entries.length, 2)
     const archived = entries.find((e) => e.indexInfo.closed !== -1)
-    assertBytes(archived?.currentRatchet.rootKey as Uint8Array | undefined, fb(0x84, 32))
+    // libsignal-node writes base64 text, and Baileys 7.1+ takes nothing else
+    assert.equal(archived?.currentRatchet.rootKey, b64(fb(0x84, 32)))
 
     const proto2 = baileysSessionToProto(serialized, local)
     assert.deepEqual(
@@ -208,11 +209,11 @@ test('baileys session: archived states without a sender chain are skipped', () =
 test('baileys sender-key: proto -> baileys states -> proto preserves the latest state', () => {
     const proto1 = fakeProtoSenderKey()
     const sender = { user: '5511999999999', server: 's.whatsapp.net' as const, device: 0 }
-    const states = protoToBaileysSenderKey(proto1, 'group@g.us', sender)
+    const states = protoToBaileysSenderKey(proto1)
     assert.equal(states.length, 1)
     assert.equal(states[0]?.senderKeyId, 0xff)
 
-    const proto2 = baileysSenderKeyToProto(states, 'group@g.us', sender)
+    const proto2 = baileysSenderKeyToProto(states)
     const decoded1 = decodeSenderKeyRecord(proto1, 'group@g.us', sender) as {
         keyId: number
         iteration: number

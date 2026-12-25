@@ -148,7 +148,7 @@ test('zapo -> baileys round-trip preserves identity and core key material', () =
 })
 
 test('migrate() reports drops when target adapter cannot write a domain', () => {
-    // Forge a snapshot with messageSecrets (zapo can write them, baileys cannot).
+    // Forge a snapshot with messageSecrets (zapo can write them, Baileys 6.x cannot).
     const baileys = fakeBaileysSnapshot()
     const { snapshot } = migrate({ from: baileysAdapter, to: zapoAdapter, data: baileys })
 
@@ -162,12 +162,19 @@ test('migrate() reports drops when target adapter cannot write a domain', () => 
         ])
     }
 
-    const losses = planLosses(zapoAdapter, baileysAdapter, fakeWithSecrets)
-    const drops = losses.filter((l) => l.severity === 'drop')
+    const drops = (targetVersion: '6' | '7'): Map<string, number> =>
+        new Map(
+            planLosses(zapoAdapter, baileysAdapter, fakeWithSecrets, { targetVersion })
+                .filter((l) => l.severity === 'drop')
+                .map((l) => [l.domain, l.count])
+        )
 
-    // baileys cannot write `messageSecrets` (and `contacts` is also non-writable
-    // — exposed only as a read of `me` from creds, not persisted back).
-    const messageSecretDrop = drops.find((l) => l.domain === 'messageSecrets')
-    assert.ok(messageSecretDrop, 'expected messageSecrets to be reported as a drop')
-    assert.equal(messageSecretDrop?.count, 1)
+    // `contacts` is never writable: exposed only as a read of `me` from creds,
+    // not persisted back. The rest came with 7.x.
+    assert.deepEqual([...drops('7').keys()], ['contacts'])
+    assert.deepEqual(
+        [...drops('6').keys()],
+        ['privacyTokens', 'deviceLists', 'contacts', 'messageSecrets']
+    )
+    assert.equal(drops('6').get('messageSecrets'), 1)
 })

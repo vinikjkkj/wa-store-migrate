@@ -1,6 +1,6 @@
 import type { StoreAdapter } from '@adapter'
 import { baileysAdapter } from '@adapters/baileys'
-import type { BaileysAuthSnapshot } from '@adapters/baileys/types'
+import type { BaileysAuthSnapshot, BaileysWriteOptions } from '@adapters/baileys/types'
 import { waWebAdapter } from '@adapters/wa-web'
 import type { WaWebSnapshot } from '@adapters/wa-web/types'
 import { whatsappRustAdapter } from '@adapters/whatsapp-rust'
@@ -29,7 +29,7 @@ export interface LibShapeMap {
 
 /** Options of `fromCanonical` per library. Libraries with one format have none. */
 export interface LibWriteOptionsMap {
-    baileys: Record<string, never>
+    baileys: BaileysWriteOptions
     zapo: Record<string, never>
     'wa-web': Record<string, never>
     whatsmeow: Record<string, never>

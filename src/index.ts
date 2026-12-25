@@ -84,7 +84,14 @@ export {
     toLibsignalAddress
 } from '@codec'
 
-export { baileysAdapter, type BaileysAuthSnapshot } from '@adapters/baileys'
+export {
+    baileysAdapter,
+    type BaileysAuthSnapshot,
+    baileysFileName,
+    type BaileysKeyType,
+    type BaileysWriteOptions,
+    parseBaileysFileName
+} from '@adapters/baileys'
 export { zapoAdapter, type ZapoStoreSnapshot } from '@adapters/zapo'
 export { whatsmeowAdapter, type WhatsmeowSnapshot } from '@adapters/whatsmeow'
 export { waWebAdapter, type WaWebSnapshot } from '@adapters/wa-web'
