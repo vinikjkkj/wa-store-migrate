@@ -35,10 +35,11 @@ recognize.
 ```jsonc
 {
   "schemaVersion": 1,
-  "source": "baileys" | "zapo" | "wa-web" | "whatsmeow" | "whatsapp-rust",
+  "source": "baileys" | "zapo" | "wa-web" | "whatsmeow" | "hypermeow" | "whatsapp-rust",
   "identity":      <IrIdentity>,         // required (scalar)
   "signedPreKey":  <IrSignedPreKey>,     // required (scalar)
   "preKeys":                Array<[number, IrPreKey]>,
+  "kyberPreKeys":           Array<[number, IrKyberPreKey]>,
   "signalIdentities":       Array<[string, base64]>,
   "sessions":               Array<[string, { address: IrAddress, record: { proto: base64 } }]>,
   "senderKeys":             Array<[string, { groupSender: IrGroupSender, record: { proto: base64 } }]>,
@@ -56,8 +57,8 @@ recognize.
 All array fields are present and may be empty (`[]`). Identity and
 signedPreKey are required scalars.
 
-`lidMappings` was added without a version bump. JSON written before that does
-not have it, and readers treat it as empty.
+`lidMappings` and `kyberPreKeys` were added without a version bump. JSON written
+before that does not have them, and readers treat them as empty.
 
 ## Map keys
 
@@ -68,6 +69,7 @@ producers, the rules are:
 | Domain                   | Key format                                                      |
 | ------------------------ | --------------------------------------------------------------- |
 | `preKeys`                | The `keyId` (number).                                           |
+| `kyberPreKeys`           | The `keyId` (number).                                           |
 | `signalIdentities`       | `irAddressKey(address)` — see below.                            |
 | `sessions`               | `irAddressKey(address)`                                         |
 | `senderKeys`             | `irGroupSenderKey(groupSender)`                                 |
@@ -159,6 +161,21 @@ included). Private keys are 32 bytes.
 }
 ```
 
+### `IrKyberPreKey`
+
+A signed ML-KEM-1024 pre-key for post-quantum (PQXDH) sessions.
+
+```jsonc
+{
+  "keyId":        number,       // below 2^24 - 1
+  "seed":         base64,       // 64 bytes (d || z), both halves of the key come from it
+  "signature":    base64,       // 64 bytes, by the identity key over the public key
+  "lastResort":   boolean,      // stays valid after use, the others do not
+  "uploaded"?:    boolean,
+  "createdAtMs"?: number
+}
+```
+
 ### `IrSignedIdentity`
 
 ```jsonc
@@ -191,7 +208,12 @@ included). Private keys are 32 bytes.
   "appStateKeyId"?:           base64,        // key new app-state patches are encrypted with
   "nctSalt"?:                 base64,        // account salt for cs tokens
   "loginCounter"?:            number,
-  "lidMigrationTs"?:          number         // seconds
+  "lidMigrationTs"?:          number,        // seconds
+  "businessName"?:            string,
+  "isHosted"?:                boolean,       // hosted business account
+  "companionMetaNonce"?:      string,        // from the history sync
+  "nextKyberPreKeyId"?:       number,
+  "kyberPreKeysUploaded"?:    boolean        // whether WhatsApp has `kyberPreKeys`
 }
 ```
 
@@ -350,6 +372,7 @@ new one. Both sides are bare users without server and device.
         "uploaded": true
     },
     "preKeys": [],
+    "kyberPreKeys": [],
     "signalIdentities": [],
     "sessions": [],
     "senderKeys": [],

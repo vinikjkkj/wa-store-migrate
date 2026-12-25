@@ -42,6 +42,8 @@ cd examples/whatsmeow-runner
 go run .
 ```
 
+The runner also works for HyperMeow, see [the recipe](../README.md#hypermeow).
+
 ### whatsapp-rust (Rust)
 
 [`whatsapp-rust-runner/`](whatsapp-rust-runner/) — imports the JSON dump

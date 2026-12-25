@@ -1,13 +1,13 @@
 # wa-store-migrate
 
 Universal store migrator for WhatsApp libraries. Convert auth+session state
-between **zapo**, **baileys**, **whatsmeow**, **wa-web**, and **whatsapp-rust**
+between **zapo**, **baileys**, **whatsmeow**, **hypermeow**, **wa-web**, and **whatsapp-rust**
 without re-pairing — every direction, no I/O.
 
 ## Why
 
 Switching WhatsApp libs (or shipping a tool that consumes them all) means
-mapping between five incompatible serialization shapes — different field names,
+mapping between incompatible serialization shapes — different field names,
 different libsignal session formats, different on-disk layouts. This library
 collapses that work into:
 
@@ -49,7 +49,7 @@ import { migrate } from 'wa-store-migrate'
 const { data, losses } = migrate({ from: 'baileys', to: 'zapo', data: baileysAuth })
 ```
 
-Both `'baileys' | 'zapo' | 'whatsmeow' | 'wa-web' | 'whatsapp-rust'` strings
+Both `'baileys' | 'zapo' | 'whatsmeow' | 'hypermeow' | 'wa-web' | 'whatsapp-rust'` strings
 and the adapter objects (`baileysAdapter`, etc.) are accepted everywhere.
 
 ## Library versions
@@ -60,7 +60,8 @@ the data itself.
 | Library         | Versions                                                         |
 | --------------- | ---------------------------------------------------------------- |
 | `baileys`       | 6.7.21 to 6.7.24, 7.0.0-rc.9 to 7.3.1                            |
-| `whatsmeow`     | schema v11 to v16 (May to December 2026); HyperMeow up to v22    |
+| `whatsmeow`     | schema v11 to v16 (May to December 2026)                         |
+| `hypermeow`     | schema up to v22 (December 2026)                                 |
 | `whatsapp-rust` | 0.6 to 0.9                                                       |
 | `zapo`          | `zapo-js` 0.3 to 1.14                                            |
 | `wa-web`        | IndexedDB layout of December 2026, and the older one of May 2026 |
@@ -367,7 +368,7 @@ const BYTES = new Set(
     (
         'pubKey privKey signature advSecretKey details accountSignatureKey accountSignature ' +
         'deviceSignature nctSalt identityKey session record keyId keyData fingerprint hash ' +
-        'indexMac valueMac token key'
+        'indexMac valueMac token key seed'
     ).split(' ')
 )
 
@@ -395,6 +396,111 @@ the chain script emits a JSON dump in `WhatsmeowSnapshot` shape and spawns
 the Go runner, which calls `device.Save` + per-domain `Put*` methods on the
 sqlstore. Rolling your own writer: same Go pattern, but you decide where to
 get the input from.
+
+### hypermeow
+
+HyperMeow is a fork of whatsmeow with the same tables, so everything above
+applies to it. Use `'hypermeow'` as the library. It carries what whatsmeow does
+not have:
+
+| Table or column                                        | Field                           |
+| ------------------------------------------------------ | ------------------------------- |
+| `whatsmeow_kyber_pre_keys`                             | `kyberPreKeys[]`                |
+| `whatsmeow_kyber_state`                                | `kyberState`                    |
+| `whatsmeow_sessions`, ids ending in `_status` or `_pq` | `sessions[]`, with the same ids |
+| `whatsmeow_device.companion_meta_nonce`                | `device.companionMetaNonce`     |
+| `whatsmeow_device.is_hosted`                           | `device.isHosted`               |
+| `whatsmeow_contacts.username`                          | `contacts[].username`           |
+
+**Read** the shared tables as in
+[`examples/chain-whatsmeow-to-rust.ts`](examples/chain-whatsmeow-to-rust.ts),
+then add the rest:
+
+```ts
+import Database from 'better-sqlite3'
+import type { HypermeowSnapshot } from 'wa-store-migrate'
+
+interface KyberRow {
+    key_id: number
+    seed: Buffer
+    signature: Buffer
+    last_resort: number
+    uploaded: number
+    created_at: number
+}
+
+function readKyber(
+    db: Database.Database,
+    jid: string
+): Pick<HypermeowSnapshot, 'kyberPreKeys' | 'kyberState'> {
+    const keys = db
+        .prepare('SELECT * FROM whatsmeow_kyber_pre_keys WHERE jid = ?')
+        .all(jid) as KyberRow[]
+    const state = db
+        .prepare('SELECT next_key_id, migrated FROM whatsmeow_kyber_state WHERE jid = ?')
+        .get(jid) as { next_key_id: number; migrated: number } | undefined
+    return {
+        kyberPreKeys: keys.map((k) => ({
+            keyId: k.key_id,
+            seed: new Uint8Array(k.seed),
+            signature: new Uint8Array(k.signature),
+            lastResort: Boolean(k.last_resort),
+            uploaded: Boolean(k.uploaded),
+            createdAt: k.created_at
+        })),
+        ...(state
+            ? { kyberState: { nextKeyId: state.next_key_id, migrated: Boolean(state.migrated) } }
+            : {})
+    }
+}
+```
+
+**Write** with the Go runner in
+[`examples/whatsmeow-runner/`](examples/whatsmeow-runner/), after you change its
+imports to `github.com/polymorfa/hypermeow`. Feed it
+`snapshot.toJSON('hypermeow', ir)`. Set `CompanionMetaNonce` and `IsHosted` on
+the device before you save it, and add the post-quantum keys:
+
+```go
+type dumpKyberPreKey struct {
+    KeyID      uint32 `json:"keyId"`
+    Seed       string `json:"seed"`
+    Signature  string `json:"signature"`
+    LastResort bool   `json:"lastResort"`
+    Uploaded   bool   `json:"uploaded"`
+    CreatedAt  int64  `json:"createdAt"`
+}
+
+type dumpKyberState struct {
+    NextKeyID uint32 `json:"nextKeyId"`
+    Migrated  bool   `json:"migrated"`
+}
+
+// Add to dump:
+//   KyberPreKeys []dumpKyberPreKey `json:"kyberPreKeys"`
+//   KyberState   *dumpKyberState   `json:"kyberState"`
+
+func importKyber(ctx context.Context, db *sql.DB, device *store.Device, d *dump) error {
+    preKeys := make([]*store.KyberPreKey, len(d.KyberPreKeys))
+    for i, k := range d.KyberPreKeys {
+        preKeys[i] = &store.KyberPreKey{
+            KeyID: k.KeyID, Seed: decode(k.Seed), Signature: *decodeArr64(k.Signature),
+            LastResort: k.LastResort, Uploaded: k.Uploaded, CreatedAt: time.UnixMilli(k.CreatedAt),
+        }
+    }
+    if err := device.KyberPreKeys.PutKyberPreKeys(ctx, preKeys); err != nil {
+        return err
+    }
+    if d.KyberState == nil {
+        return nil
+    }
+    _, err := db.ExecContext(ctx, `
+        INSERT INTO whatsmeow_kyber_state (jid, next_key_id, migrated) VALUES ($1, $2, $3)
+        ON CONFLICT (jid) DO UPDATE SET next_key_id=excluded.next_key_id, migrated=excluded.migrated`,
+        device.ID.String(), d.KyberState.NextKeyID, d.KyberState.Migrated)
+    return err
+}
+```
 
 ### wa-web
 
@@ -533,17 +639,18 @@ Four columns take something other than the field of the same name:
 Pass `{ targetVersion: '0.7' }` when the database is for 0.7 or later. The Rust
 runner does not need it, because the `Backend` picks the format itself.
 
-## Direction matrix (20 routes)
+## Direction matrix (30 routes)
 
-|                     | → zapo | → baileys | → whatsmeow | → wa-web | → whatsapp-rust |
-| ------------------- | :----: | :-------: | :---------: | :------: | :-------------: |
-| **zapo →**          |   —    |     ✓     |      ✓      |    ✓     |        ✓        |
-| **baileys →**       |   ✓    |     —     |      ✓      |    ✓     |        ✓        |
-| **whatsmeow →**     |   ✓    |     ✓     |      —      |    ✓     |        ✓        |
-| **wa-web →**        |   ✓    |     ✓     |      ✓      |    —     |        ✓        |
-| **whatsapp-rust →** |   ✓    |     ✓     |      ✓      |    ✓     |        —        |
+|                     | → zapo | → baileys | → whatsmeow | → hypermeow | → wa-web | → whatsapp-rust |
+| ------------------- | :----: | :-------: | :---------: | :---------: | :------: | :-------------: |
+| **zapo →**          |   —    |     ✓     |      ✓      |      ✓      |    ✓     |        ✓        |
+| **baileys →**       |   ✓    |     —     |      ✓      |      ✓      |    ✓     |        ✓        |
+| **whatsmeow →**     |   ✓    |     ✓     |      —      |      ✓      |    ✓     |        ✓        |
+| **hypermeow →**     |   ✓    |     ✓     |      ✓      |      —      |    ✓     |        ✓        |
+| **wa-web →**        |   ✓    |     ✓     |      ✓      |      ✓      |    —     |        ✓        |
+| **whatsapp-rust →** |   ✓    |     ✓     |      ✓      |      ✓      |    ✓     |        —        |
 
-All 20 cross-direction routes are covered by the matrix test suite.
+All 30 cross-direction routes are covered by the matrix test suite.
 
 ## Loss matrix
 
@@ -560,9 +667,13 @@ Drops per destination (when the source carries data in that domain):
 | `zapo`                          | status sessions                                                                       |
 | `baileys`                       | `contacts`, post-quantum sessions                                                     |
 | `baileys`, `targetVersion: '6'` | also `privacyTokens`, `deviceLists`, `lidMappings`, `messageSecrets`, status sessions |
-| `whatsmeow`                     | `deviceLists`                                                                         |
+| `whatsmeow`                     | `deviceLists`, status and post-quantum sessions                                       |
+| `hypermeow`                     | `deviceLists`                                                                         |
 | `wa-web`                        | none (post-`c.us` normalization)                                                      |
 | `whatsapp-rust`                 | `contacts`                                                                            |
+
+`kyberPreKeys`, the post-quantum pre-keys, are dropped everywhere except in
+`hypermeow`. See [Limits](#limits).
 
 Some libraries keep a separate session per device for status updates, or for
 post-quantum encryption. If the destination has no place for one, the entry in
@@ -594,9 +705,12 @@ unreadable. New messages are not affected in any direction.
 - **Status sessions.** Baileys 7.2 and later, whatsapp-rust and HyperMeow can keep
   a second session per device for status posts. Older versions of Baileys have
   none, so they cannot read a status post sent on one.
-- **Post-quantum pre-keys.** They are not migrated. Libraries that use them
-  create and upload new ones. A first message encrypted with an old one has to
-  be sent again.
+- **Post-quantum pre-keys.** Only the `hypermeow` adapter reads and writes them.
+  Any other library that uses them creates and uploads new ones, and a first
+  message encrypted with an old one has to be sent again. If HyperMeow uploaded
+  such keys (`kyberState.migrated`) and you move to a library without
+  post-quantum support, WhatsApp may keep handing them out until they are
+  replaced or the device is linked again.
 
 ## Filtering domains
 
@@ -665,8 +779,16 @@ Sessions and sender-keys are persisted as the UTF-8 bytes of
 The adapter contains a hand-written codec for that mapping
 ([`go-libsignal-codec.ts`](src/adapters/whatsmeow/go-libsignal-codec.ts)).
 
-HyperMeow stores the same things, plus status and post-quantum sessions under
-addresses that end in `_status` and `_pq`. Use this adapter for both.
+### `hypermeow`
+
+The `whatsmeow` adapter plus HyperMeow's own rows, listed in
+[the recipe](#hypermeow). A HyperMeow store can also be read as `'whatsmeow'`,
+but then the post-quantum pre-keys and usernames are lost.
+
+When the source has no post-quantum pre-keys, the output says that none are
+uploaded, and HyperMeow creates them itself if your app turns them on.
+
+Per-chat settings, such as mute and wallpaper, are not migrated.
 
 ### `wa-web`
 
@@ -715,6 +837,7 @@ import {
     baileysAdapter,
     zapoAdapter,
     whatsmeowAdapter,
+    hypermeowAdapter,
     waWebAdapter,
     whatsappRustAdapter,
     ADAPTERS, // string → adapter map
@@ -759,8 +882,8 @@ import {
 - `snapshot.toJSON(ir)` — portable lib-agnostic IR JSON (round-trips through
   `snapshot.fromJSON()`).
 - `snapshot.toJSON(lib, ir, options?)` — JSON shape of a specific lib (`'baileys' |
-'wa-web' | 'whatsmeow' | 'whatsapp-rust'`). `baileys`/`wa-web` emit the
-  `{type:'Buffer', data:'<base64>'}` convention; `whatsmeow`/`whatsapp-rust`
+'wa-web' | 'whatsmeow' | 'hypermeow' | 'whatsapp-rust'`). `baileys`/`wa-web` emit the
+  `{type:'Buffer', data:'<base64>'}` convention; `whatsmeow`/`hypermeow`/`whatsapp-rust`
   emit raw base64 strings (matches Go's `base64.StdEncoding` and rust's
   `base64::engine::general_purpose::STANDARD`).
 

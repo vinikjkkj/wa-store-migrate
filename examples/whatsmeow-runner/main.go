@@ -68,6 +68,7 @@ type dumpDevice struct {
 	MeLid          string           `json:"meLid,omitempty"`
 	Platform       string           `json:"platform,omitempty"`
 	PushName       string           `json:"pushName,omitempty"`
+	BusinessName   string           `json:"businessName,omitempty"`
 	LIDMigrationTS int64            `json:"lidMigrationTs,omitempty"`
 	NCTSalt        string           `json:"nctSalt,omitempty"`
 }
@@ -336,6 +337,7 @@ func main() {
 	}
 	device.Platform = d.Device.Platform
 	device.PushName = d.Device.PushName
+	device.BusinessName = d.Device.BusinessName
 	device.LIDMigrationTimestamp = d.Device.LIDMigrationTS
 	device.FacebookUUID = uuid.Nil
 	device.Initialized = true
